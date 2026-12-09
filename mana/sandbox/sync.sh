@@ -92,6 +92,21 @@ import json, sys
 p = "/workspace/manabot/config/app.json"
 c = json.load(open(p)); c["dir"] = f"/tmp/manabot/app/{sys.argv[1]}-fork"; json.dump(c, open(p, "w"), indent=2)
 PY
+# A restart ends every running agent turn, so wait until no agent is working (up to MANABOT_IDLE_WAIT seconds).
+busy_turns() {
+  python3 - "$MANABOT/home/.config/OpenBot/openbot.db" <<'PY' 2>/dev/null || echo 0
+import sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=5)
+print(db.execute("select count(*) from projection_threads where active_turn_id is not null").fetchone()[0])
+PY
+}
+waited=0
+idle_limit=${MANABOT_IDLE_WAIT:-1800}
+while [ "$(busy_turns)" -gt 0 ] && [ "$waited" -lt "$idle_limit" ]; do
+  [ "$waited" -eq 0 ] && { echo "[sync] agents are working; waiting before the restart"; record result=waiting-for-agents latestUpstream="$latest" commit="$head"; }
+  sleep 15; waited=$((waited + 15))
+done
+[ "$waited" -ge "$idle_limit" ] && echo "[sync] agents still working after ${idle_limit}s; restarting anyway"
 supervisorctl restart manabot-server >/dev/null
 ok=0
 for _ in $(seq 1 45); do

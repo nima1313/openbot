@@ -57,7 +57,9 @@ from a Mana scheduled task:
 2. Merge its tag into `manabot`. A conflict only in `.github/workflows/` is resolved by keeping the files
    deleted; any other conflict stops the sync, notifies, and keeps the running version.
 3. Build the fork and pack it over that release's AppImage.
-4. Restart the server and wait for it to report the new version; roll back if it does not.
+4. Wait until no agent is in a turn (up to `MANABOT_IDLE_WAIT` seconds, default 1800), since a restart
+   cuts off running turns. Then restart the server and wait for it to report the new version; roll back if
+   it does not.
 5. Push `manabot` to the fork.
 
 Release tags are used instead of `main` because the base AppImage (native modules, Electron) must match

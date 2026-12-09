@@ -62,16 +62,22 @@ Kept as small as possible, so that upstream releases merge without conflicts:
 ## Staying up to date
 
 The `manabot` branch is upstream's latest **release tag** plus the commits above. `sandbox/sync.sh` runs
-from a Mana scheduled task:
+from a scheduled OpenBot routine on the ManaBot server itself (its check script starts the sync in the
+background, so nothing depends on a laptop), from the Mana task, or from the app's "Update now" button:
 
 1. Read the latest upstream release.
-2. Merge its tag into `manabot`. A conflict only in `.github/workflows/` is resolved by keeping the files
-   deleted; any other conflict stops the sync, notifies, and keeps the running version.
-3. Build the fork and pack it over that release's AppImage.
-4. Wait until no agent is in a turn (up to `MANABOT_IDLE_WAIT` seconds, default 1800), since a restart
-   cuts off running turns. Then restart the server and wait for it to report the new version; roll back if
-   it does not.
-5. Push `manabot` to the fork.
+2. Push local commits on `manabot` that the fork does not have yet; if that fails, stop and notify instead
+   of dropping them.
+3. Merge the release tag into `manabot`. A conflict only in `.github/workflows/` is resolved by keeping the
+   files deleted; any other conflict stops the sync, notifies, and keeps the running version.
+4. Build the fork and pack it over that release's AppImage.
+5. Install the fork's `mana/` pieces (scripts, gateway, control API, Pi extension) in `/workspace/manabot`.
+6. Wait until no agent is in a turn (up to `MANABOT_IDLE_WAIT` seconds, default 1800), since a restart
+   cuts off running turns. Then restart the changed daemons and the server and wait for it to report the
+   new version; roll back if it does not.
+7. Push `manabot` to the fork: with the GitHub account connected in Mana when the sync runs in a Mana chat
+   or task, otherwise through the gateway's GitHub connection (REST git data API). Both need the Mana
+   GitHub app to have access to the fork.
 
 Release tags are used instead of `main` because the base AppImage (native modules, Electron) must match
 the JavaScript bundle, and because OpenBot migrations are irreversible.

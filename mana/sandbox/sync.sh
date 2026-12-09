@@ -29,6 +29,18 @@ if [ ! -d "$SRC/.git" ]; then
 fi
 cd "$SRC"
 git fetch -q origin "$BRANCH" && git fetch -q upstream --tags || { record result=error message="fetch failed"; exit 1; }
+# Commits made here (by an agent, or a merge whose push failed) are pushed before the reset below would drop them.
+if git rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null && [ -n "$(git rev-list "origin/$BRANCH..$BRANCH")" ]; then
+  git checkout -q "$BRANCH"
+  if python3 "$MANABOT/bin/push-fork.py" "$SRC" "$BRANCH"; then
+    git fetch -q origin "$BRANCH"
+  else
+    record result=push-blocked latestUpstream="$latest" commit="$(git rev-parse HEAD)" \
+      message="Local commits on $BRANCH are not on the fork yet and could not be pushed; the sync waits for them"
+    python3 "$MANABOT/bin/notify.py" "ManaBot sync is waiting for a push" "Commits in $SRC are not on the fork. Give the Mana GitHub app access to the fork, then the next sync pushes them."
+    exit 1
+  fi
+fi
 git checkout -q -B "$BRANCH" "origin/$BRANCH"
 git reset -q --hard "origin/$BRANCH"
 git -c user.name="ManaBot sync" -c user.email="manabot@users.noreply.github.com" \
@@ -92,6 +104,23 @@ import json, sys
 p = "/workspace/manabot/config/app.json"
 c = json.load(open(p)); c["dir"] = f"/tmp/manabot/app/{sys.argv[1]}-fork"; json.dump(c, open(p, "w"), indent=2)
 PY
+# Install the fork's own Mana pieces (scripts, gateway, control API, Pi extension). Each file is replaced
+# through a rename, so this running script keeps reading its old copy.
+deploy() {
+  local from=$1 to=$2 tmp
+  [ -f "$from" ] || return 0
+  cmp -s "$from" "$to" && return 0
+  tmp=$(mktemp "$to.XXXXXX") && cp "$from" "$tmp" && chmod --reference="$from" "$tmp" && mv -f "$tmp" "$to" && changed=1
+}
+mkdir -p "$MANABOT/pi"
+for f in "$SRC"/mana/sandbox/*.sh "$SRC"/mana/sandbox/*.py; do changed=0; deploy "$f" "$MANABOT/bin/$(basename "$f")"; done
+changed=0; deploy "$SRC/mana/sandbox/packages.txt" "$MANABOT/config/packages.txt"
+gateway_changed=0
+for f in "$SRC"/mana/gateway/*.py; do changed=0; deploy "$f" "$MANABOT/gateway/$(basename "$f")"; [ "$changed" = 1 ] && gateway_changed=1; done
+changed=0; deploy "$SRC/mana/control/control.py" "$MANABOT/control/control.py"; control_changed=$changed
+for f in "$SRC"/mana/pi/*.js; do changed=0; deploy "$f" "$MANABOT/pi/$(basename "$f")"; done
+chmod +x "$MANABOT"/bin/*.sh "$MANABOT"/bin/*.py
+
 # A restart ends every running agent turn, so wait until no agent is working (up to MANABOT_IDLE_WAIT seconds).
 busy_turns() {
   python3 - "$MANABOT/home/.config/OpenBot/openbot.db" <<'PY' 2>/dev/null || echo 0
@@ -107,6 +136,8 @@ while [ "$(busy_turns)" -gt 0 ] && [ "$waited" -lt "$idle_limit" ]; do
   sleep 15; waited=$((waited + 15))
 done
 [ "$waited" -ge "$idle_limit" ] && echo "[sync] agents still working after ${idle_limit}s; restarting anyway"
+[ "$gateway_changed" = 1 ] && supervisorctl restart manabot-gateway >/dev/null
+[ "$control_changed" = 1 ] && supervisorctl restart manabot-control >/dev/null
 supervisorctl restart manabot-server >/dev/null
 ok=0
 for _ in $(seq 1 45); do

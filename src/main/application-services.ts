@@ -400,6 +400,7 @@ import {
   startWindowsShow,
   windowsOpenInBackground,
 } from "./main-window";
+import { startSavedEndpointRuntimes } from "./mana-edition";
 import { DATA_SKILL_SLUG, ManagedSkillService, SKILL_CREATOR_SKILL_SLUG } from "./managed-skill-service";
 import {
   MCP_ACCESS_FILE,
@@ -1933,6 +1934,7 @@ export async function createApplicationServices({
     runCauseEffect(customProviders.load()),
     runCauseEffect(customAgents.load()),
   ]);
+  startSavedEndpointRuntimes(customProviders, providerRuntimes);
   const providerDetectionSettings = new ProviderDetectionSettingsStore(
     join(app.getPath("userData"), PROVIDER_DETECTION_SETTINGS_FILE),
   );

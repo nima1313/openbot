@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Adds the Mana endpoint to OpenBot's custom providers before OpenBot starts.
+
+It keeps every other saved endpoint. The Mana endpoint needs no key: the gateway listens
+only on 127.0.0.1 in the Mana sandbox and adds Mana's own credentials itself.
+"""
+import json, os, urllib.request
+from pathlib import Path
+
+MANABOT = Path(os.environ.get("MANABOT_HOME", "/workspace/manabot"))
+port = (MANABOT / "gateway-state" / "port").read_text().strip()
+base = f"http://127.0.0.1:{port}/v1"
+cache = MANABOT / "gateway-state" / "models.json"
+try:
+    with urllib.request.urlopen(base + "/models", timeout=5) as response:
+        listed = json.load(response)["data"]
+    cache.write_text(json.dumps(listed))
+except Exception:
+    listed = json.loads(cache.read_text()) if cache.exists() else []
+
+models = []
+for m in listed:
+    entry = {"id": m["id"], "name": m["name"], "contextWindow": m["context_length"], "maxOutput": m["max_output_tokens"]}
+    if m.get("reasoning_efforts"):
+        entry["reasoningEfforts"] = m["reasoning_efforts"]
+    if "image" in m.get("input_modalities", []):
+        entry["inputs"] = ["image"]
+    models.append(entry)
+
+user_data = Path(os.environ["HOME"]) / ".config" / "OpenBot"
+user_data.mkdir(parents=True, exist_ok=True)
+path = user_data / "openbot-custom-providers-v1.json"
+try:
+    data = json.loads(path.read_text())
+    assert data.get("version") == 1
+except Exception:
+    data = {"version": 1, "providers": []}
+mana = {"id": "mana", "name": "Mana", "baseUrl": base, "models": models, "secret": None, "harness": "pi"}
+others = [p for p in data["providers"] if p.get("id") != "mana"]
+current = next((p for p in data["providers"] if p.get("id") == "mana"), None)
+if models and current != mana:
+    data["providers"] = [mana] + others
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data) + "\n")
+    tmp.chmod(0o600)
+    tmp.replace(path)
+    print(f"seeded the Mana endpoint with {len(models)} models")
+
+setup = user_data / "openbot-setup-v2.json"
+if models and not setup.exists():
+    import datetime
+    default = "claude-sonnet-5-5" if any(m["id"] == "claude-sonnet-5-5" for m in models) else models[0]["id"]
+    setup.write_text(json.dumps({"version": 2, "preferredProvider": "pi", "preferredModel": "mana/" + default,
+                                 "completedAt": datetime.datetime.now(datetime.timezone.utc).isoformat()}) + "\n")
+    setup.chmod(0o600)
+    print("set Mana as the default model: mana/" + default)

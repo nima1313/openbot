@@ -1,0 +1,72 @@
+# ManaBot: OpenBot for Mana
+
+ManaBot is a fork of [OpenBot](https://github.com/nightly-labs/openbot) that runs as a server inside a
+[Mana](https://mana.space) sandbox and uses Mana's models. No model provider account or API key is
+needed: every agent talks to a small gateway that forwards to Mana's model router, and Mana credits pay
+for the calls. The OpenBot UI stays the same: use the OpenBot desktop app or `openbot.run/app`, and pick
+the server named in the Mana app.
+
+Personal, noncommercial use under the [PolyForm Noncommercial License 1.0.0](../LICENSE), like upstream.
+
+## How it fits together
+
+```
+Mana workspace                      Mana sandbox (always on)
+apps/manabot  ── ingress ──▶  manabot-control (control/control.py)
+ (Mana app)                        │  status, sign-in, logs, restart, update
+                                   ▼
+                        OpenBot server (Electron, headless, Xvfb)
+                          agents ── Pi harness ── custom endpoint "mana"
+                                                      │
+                                                      ▼
+                                   manabot-gateway (gateway/gateway.py)
+                                   OpenAI-compatible API on 127.0.0.1
+                                     GPT  ─▶ Mana router (OpenAI)
+                                     Claude ─▶ Mana router (Anthropic Messages, translated)
+```
+
+- `gateway/gateway.py`: OpenAI-compatible `/v1/models` and `/v1/chat/completions`. GPT models pass
+  through. Claude models are translated to Anthropic Messages, with streaming, tools, images, prompt
+  caching, effort, and thinking blocks kept across tool calls.
+- `sandbox/run-server.sh`: starts OpenBot like the upstream Docker image does (`resources/hosting/openbot-container`),
+  with `--no-sandbox`: the Mana sandbox has no user namespaces, and the sandbox itself is the boundary.
+- `sandbox/seed-config.py`: before each start, adds the `mana` custom endpoint (Pi harness) and, on the
+  first start, makes `mana/claude-sonnet-5-5` the default model and marks onboarding done.
+- `sandbox/prepare-app.py`: downloads the upstream release AppImage, checks its SHA-256, extracts it,
+  and copies the fork's `app.asar` over it.
+- `sandbox/build-overlay.sh`: builds this fork (`bun install`, `bun run build`) and packs `out/` into the
+  release's `app.asar`. A build of an unchanged release tag is byte-identical to the release's `out/`.
+- `sandbox/sync.sh`: follows upstream releases (see below).
+- `control/control.py`: the API behind the Mana app. Only the workspace owner can call it.
+- `app/manabot.jsx`: the Mana app (a `user_div`).
+
+## Code changes outside `mana/`
+
+Kept as small as possible, so that upstream releases merge without conflicts:
+
+- `src/main/mana-edition.ts` and one call in `src/main/application-services.ts`: at start, download the
+  runtime (Pi or OpenCode) of each saved custom endpoint, so a seeded endpoint works with no click.
+- `.github/workflows/` is removed on this branch, so upstream CI does not run in the fork.
+
+## Staying up to date
+
+The `manabot` branch is upstream's latest **release tag** plus the commits above. `sandbox/sync.sh` runs
+from a Mana scheduled task:
+
+1. Read the latest upstream release.
+2. Merge its tag into `manabot`. A conflict only in `.github/workflows/` is resolved by keeping the files
+   deleted; any other conflict stops the sync, notifies, and keeps the running version.
+3. Build the fork and pack it over that release's AppImage.
+4. Restart the server and wait for it to report the new version; roll back if it does not.
+5. Push `manabot` to the fork.
+
+Release tags are used instead of `main` because the base AppImage (native modules, Electron) must match
+the JavaScript bundle, and because OpenBot migrations are irreversible.
+
+## Install in a new Mana sandbox
+
+```sh
+bash mana/sandbox/install.sh
+```
+
+Then open the ManaBot app in Mana and sign the server in with your OpenBot account email.

@@ -48,4 +48,6 @@ export OPENBOT_SERVER=1
 export OPENBOT_MANA_GATEWAY_URL="http://127.0.0.1:$(cat "$MANABOT/gateway-state/port")/v1"
 echo "$$" >"$XDG_RUNTIME_DIR/openbot.pid"
 log "Starting OpenBot $version (Electron sandbox off: the Mana sandbox has no user namespaces)"
-exec "$APP/openbot" --no-sandbox --password-store=gnome-libsecret --disable-dev-shm-usage --disable-gpu
+debug=()
+[ -s "$MANABOT/config/debug-port" ] && debug=(--remote-debugging-address=127.0.0.1 "--remote-debugging-port=$(cat "$MANABOT/config/debug-port")")
+exec "$APP/openbot" "${debug[@]}" --no-sandbox --password-store=gnome-libsecret --disable-dev-shm-usage --disable-gpu

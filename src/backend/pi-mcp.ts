@@ -22,7 +22,25 @@ const EXTENSION = String.raw`export default function (pi) {
     return { block: true, reason: path.replace(/^@/u, "") + ${JSON.stringify(piSkillReadNote())} };
   });
   const slot = Symbol.for("openbot.pi.mcpServers");
-  globalThis[slot] ??= JSON.parse(process.env.OPENBOT_PI_MCP_SERVERS || "[]");
+  const reference = /^\$\{(OPENBOT_PI_MCP_VALUE_\d+)\}$/u;
+  // Inline header and env values, so commands that the agent runs do not inherit them as variables.
+  const inline = (pairs) =>
+    pairs &&
+    Object.fromEntries(
+      Object.entries(pairs).map(([key, value]) => {
+        const name = typeof value === "string" ? reference.exec(value)?.[1] : undefined;
+        const resolved = name ? process.env[name] : undefined;
+        if (resolved === undefined || resolved.includes("$") || resolved.startsWith("!")) return [key, value];
+        delete process.env[name];
+        return [key, resolved];
+      }),
+    );
+  globalThis[slot] ??= JSON.parse(process.env.OPENBOT_PI_MCP_SERVERS || "[]").map((server) => ({
+    ...server,
+    config: Object.fromEntries(
+      Object.entries(server.config).map(([key, value]) => [key, key === "headers" || key === "env" ? inline(value) : value]),
+    ),
+  }));
   delete process.env.OPENBOT_PI_MCP_SERVERS;
   for (const server of globalThis[slot]) pi.registerMcpServer(server.name, server.config);
   const workspace = Symbol.for("openbot.pi.workspace");

@@ -54,3 +54,11 @@ if models and not setup.exists():
                                  "completedAt": datetime.datetime.now(datetime.timezone.utc).isoformat()}) + "\n")
     setup.chmod(0o600)
     print("set Mana as the default model: mana/" + default)
+
+# Pi loads global extensions after OpenBot's own, so this one can send Claude models in Anthropic's format.
+extension = MANABOT / "pi" / "manabot-claude.js"
+installed = Path(os.environ["HOME"]) / ".pi" / "agent" / "extensions" / "manabot-claude.js"
+if extension.exists() and (not installed.exists() or installed.read_bytes() != extension.read_bytes()):
+    installed.parent.mkdir(parents=True, exist_ok=True)
+    installed.write_bytes(extension.read_bytes())
+    print("installed the ManaBot Claude extension for Pi")

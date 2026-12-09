@@ -3,7 +3,9 @@
 
 OpenBot (Pi or OpenCode harness) talks to it as a custom OpenAI-compatible endpoint.
 GPT models pass through to Mana's OpenAI router; Claude models are translated to
-Anthropic Messages. Mana credits pay for every call; no provider key is needed.
+Anthropic Messages. Pi, with the ManaBot extension (mana/pi), sends Claude models in
+Anthropic's own format to /v1/messages, which passes them through untranslated.
+Mana credits pay for every call; no provider key is needed.
 """
 import asyncio, json, os, secrets, sys, time, uuid
 from collections import OrderedDict
@@ -126,7 +128,7 @@ async def models(request):
         return error_response(401, "Missing or wrong ManaBot gateway key.", "authentication_error")
     now = int(time.time())
     return web.json_response({"object": "list", "data": [
-        {"id": m["id"], "object": "model", "created": now, "owned_by": "mana", "name": m["name"],
+        {"id": m["id"], "object": "model", "created": now, "owned_by": "mana", "name": m["name"], "family": m["family"],
          "context_length": m["context"], "max_output_tokens": m["max_output"],
          "reasoning_efforts": m["efforts"], "input_modalities": ["text", "image"] if m["image"] else ["text"]}
         for m in MODELS]})
@@ -150,6 +152,8 @@ async def openai_chat(request, body, session):
     payload.pop("store", None)
     if not payload.get("stream"):
         payload.pop("stream_options", None)
+    # OpenAI accepts function tools with reasoning only on /v1/responses, which Mana's router does not
+    # offer (it answers 404), so GPT models run tool turns without reasoning.
     if payload.get("tools"):
         payload["reasoning_effort"] = "none"
     elif payload.get("reasoning_effort") in ("minimal",):
@@ -463,6 +467,79 @@ async def anthropic_chat(request, body, model, session):
         return response
 
 
+# ---------------- Anthropic Messages passthrough ----------------
+
+def anthropic_error(status, message, kind="invalid_request_error"):
+    return web.json_response({"type": "error", "error": {"type": kind, "message": message}}, status=status)
+
+
+def record_messages_usage(model_id, raw):
+    usage = usage_of(raw)
+    stats.record(model_id, True, usage["prompt_tokens"], usage["completion_tokens"],
+                 usage["prompt_tokens_details"]["cached_tokens"])
+
+
+async def messages(request):
+    """Anthropic Messages for Claude models, passed through to Mana's router as sent."""
+    if not authorized(request):
+        return anthropic_error(401, "Missing or wrong ManaBot gateway key.", "authentication_error")
+    try:
+        body = await request.json()
+    except Exception:
+        return anthropic_error(400, "The body is not JSON.")
+    model_id = str(body.get("model", "")).split("/")[-1]
+    model = BY_ID.get(model_id)
+    if not model or model["family"] != "anthropic":
+        claude = [m["id"] for m in MODELS if m["family"] == "anthropic"]
+        return anthropic_error(404, f"Mana does not offer the Claude model '{model_id}'. Use one of: " + ", ".join(claude),
+                               "not_found_error")
+    body["model"] = model_id
+    if isinstance(body.get("max_tokens"), (int, float)):
+        body["max_tokens"] = int(min(body["max_tokens"], model["max_output"]))
+    an = mana_router.provider("anthropic")
+    headers = {**an.headers, "content-type": "application/json",
+               "anthropic-version": request.headers.get("anthropic-version", "2023-06-01")}
+    if request.headers.get("anthropic-beta"):
+        headers["anthropic-beta"] = request.headers["anthropic-beta"]
+    session = request.app["session"]
+    try:
+        async with session.post(an.url + "/v1/messages", json=body, headers=headers, allow_redirects=False) as upstream:
+            if upstream.status != 200:
+                text = await upstream.text()
+                stats.record(model_id, False, error=text)
+                return web.Response(status=upstream.status, text=text, content_type="application/json")
+            if not body.get("stream"):
+                data = await upstream.json()
+                record_messages_usage(model_id, data.get("usage") or {})
+                return web.json_response(data)
+            response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+            await response.prepare(request)
+            raw, buffer = {}, b""
+            async for chunk in upstream.content.iter_any():
+                await response.write(chunk)
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    if not line.startswith(b"data:") or b'"usage"' not in line:
+                        continue
+                    try:
+                        ev = json.loads(line[5:])
+                    except Exception:
+                        continue
+                    if ev.get("type") == "message_start":
+                        raw.update((ev.get("message") or {}).get("usage") or {})
+                    elif ev.get("type") == "message_delta":
+                        raw.update({k: v for k, v in (ev.get("usage") or {}).items() if v is not None})
+            record_messages_usage(model_id, raw)
+            await response.write_eof()
+            return response
+    except (asyncio.CancelledError, ConnectionResetError):
+        raise
+    except Exception as exc:
+        stats.record(model_id, False, error=repr(exc))
+        return anthropic_error(502, f"The Mana model router failed: {exc}", "api_error")
+
+
 async def chat(request):
     if not authorized(request):
         return error_response(401, "Missing or wrong ManaBot gateway key.", "authentication_error")
@@ -512,6 +589,7 @@ def main():
     for prefix in ("", "/v1"):
         app.router.add_get(prefix + "/models", models)
         app.router.add_post(prefix + "/chat/completions", chat)
+        app.router.add_post(prefix + "/messages", messages)
     app.router.add_get("/healthz", health)
     app.router.add_get("/admin/stats", admin_stats)
     sys.path.insert(0, str(Path(__file__).resolve().parent))

@@ -19,19 +19,27 @@ apps/manabot  ── ingress ──▶  manabot-control (control/control.py)
                           agents ── Pi harness ── custom endpoint "mana"
                                                       │
                                                       ▼
-                                   manabot-gateway (gateway/gateway.py)
-                                   OpenAI-compatible API on 127.0.0.1
-                                     GPT  ─▶ Mana router (OpenAI)
-                                     Claude ─▶ Mana router (Anthropic Messages, translated)
+                                   manabot-gateway (gateway/gateway.py) on 127.0.0.1
+                                     GPT    /v1/chat/completions ─▶ Mana router (OpenAI)
+                                     Claude /v1/messages ─▶ Mana router (Anthropic, as sent)
 ```
 
-- `gateway/gateway.py`: OpenAI-compatible `/v1/models` and `/v1/chat/completions`. GPT models pass
-  through. Claude models are translated to Anthropic Messages, with streaming, tools, images, prompt
-  caching, effort, and thinking blocks kept across tool calls.
+- `gateway/gateway.py`: OpenAI-compatible `/v1/models` and `/v1/chat/completions`, plus Anthropic
+  `/v1/messages`. GPT models pass through. Claude models sent to `/v1/messages` pass through untouched;
+  Claude models sent to `/v1/chat/completions` (OpenCode, or Pi without the extension below) are
+  translated, with streaming, tools, images, prompt caching, effort, and thinking blocks kept across tool
+  calls. GPT models run tool turns without reasoning: OpenAI allows function tools with reasoning only on
+  `/v1/responses`, which Mana's router does not offer.
+- `pi/manabot-claude.js`: a global Pi extension. OpenBot registers every custom endpoint with Pi as
+  OpenAI Chat Completions; Pi loads global extensions after OpenBot's, so this one re-registers the `mana`
+  provider with Claude models on `anthropic-messages` (adaptive thinking, signed thinking blocks, cache
+  markers, all native). GPT models keep OpenBot's registration. When OpenBot's endpoint data looks
+  different, it does nothing and Claude falls back to the translation.
 - `sandbox/run-server.sh`: starts OpenBot like the upstream Docker image does (`resources/hosting/openbot-container`),
   with `--no-sandbox`: the Mana sandbox has no user namespaces, and the sandbox itself is the boundary.
-- `sandbox/seed-config.py`: before each start, adds the `mana` custom endpoint (Pi harness) and, on the
-  first start, makes `mana/claude-sonnet-5-5` the default model and marks onboarding done.
+- `sandbox/seed-config.py`: before each start, adds the `mana` custom endpoint (Pi harness), installs
+  `pi/manabot-claude.js` in `~/.pi/agent/extensions/`, and, on the first start, makes
+  `mana/claude-sonnet-5-5` the default model and marks onboarding done.
 - `sandbox/prepare-app.py`: downloads the upstream release AppImage, checks its SHA-256, extracts it,
   and copies the fork's `app.asar` over it.
 - `sandbox/build-overlay.sh`: builds this fork (`bun install`, `bun run build`) and packs `out/` into the
@@ -46,6 +54,9 @@ Kept as small as possible, so that upstream releases merge without conflicts:
 
 - `src/main/mana-edition.ts` and one call in `src/main/application-services.ts`: at start, download the
   runtime (Pi or OpenCode) of each saved custom endpoint, so a seeded endpoint works with no click.
+- `src/backend/pi-mcp.ts`: Pi's MCP extension inlines header and env values instead of leaving them in
+  `OPENBOT_PI_MCP_VALUE_*` variables, which every command an agent ran inherited (bridge tokens included).
+  Drop this change once upstream fixes it.
 - `.github/workflows/` is removed on this branch, so upstream CI does not run in the fork.
 
 ## Staying up to date

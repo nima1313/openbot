@@ -514,6 +514,9 @@ def main():
         app.router.add_post(prefix + "/chat/completions", chat)
     app.router.add_get("/healthz", health)
     app.router.add_get("/admin/stats", admin_stats)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import connections
+    connections.install(app, authorized)
     web.run_app(app, host="127.0.0.1", port=port, access_log=None, print=None)
 
 

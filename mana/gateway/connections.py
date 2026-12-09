@@ -1,0 +1,106 @@
+import asyncio, json, os, sys, time
+
+from aiohttp import web, ClientSession, ClientTimeout
+
+sys.path[:0] = ["/workspace"]
+import symbolic_proxy
+
+PASS = {"content-type": "${override}", "accept": "${override}"}
+
+SERVICES = {
+    "github": {
+        "url": "https://api.github.com",
+        "headers": {"authorization": "Bearer ${secrets.GITHUB_OAUTH_TOKEN}", "x-github-api-version": "${override}"},
+        "about": "GitHub REST API as nima1313 (Mana GitHub connection). Writes act as Nima.",
+    },
+    "cloudflare": {
+        "url": "https://api.cloudflare.com/client/v4",
+        "headers": {"authorization": "Bearer ${secrets.CLOUDFLARE_API_TOKEN}"},
+        "about": "Cloudflare API v4 with Nima's saved token.",
+    },
+    "soniox": {
+        "url": "https://api.soniox.com/v1",
+        "headers": {"authorization": "Bearer ${secrets.SONIOX_API_KEY}"},
+        "about": "Soniox REST API (speech to text, TTS, files) with Nima's saved key.",
+    },
+    "typesafe": {
+        "url": "https://api.typesafe.ai",
+        "headers": {"authorization": "Bearer ${secrets.TYPESAFE_API_KEY}"},
+        "about": "TypeSafe API with Nima's saved key.",
+    },
+    "instagram": {
+        "url": "https://www.instagram.com",
+        "headers": {"cookie": "sessionid=${secrets.INSTAGRAM_SESSIONID}", "x-ig-app-id": "${override}",
+                    "x-csrftoken": "${override}", "user-agent": "${override}", "x-requested-with": "${override}"},
+        "about": "instagram.com logged in with Nima's saved session cookie. Acts as his Instagram account.",
+    },
+}
+METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+HOP = {"content-length", "transfer-encoding", "connection", "content-encoding", "keep-alive"}
+
+_proxies = {}
+_locks = {}
+_log = []
+
+
+def _proxy(service, method):
+    key = (service, method)
+    if key not in _proxies:
+        spec = SERVICES[service]
+        _proxies[key] = symbolic_proxy.private({
+            "name": f"manabot-{service}-{method.lower()}",
+            "url": spec["url"], "method": method, "allow_subpaths": True,
+            "headers": {**PASS, **spec["headers"]},
+        })
+    p = _proxies[key]
+    return p.url, dict(p.headers)
+
+
+async def index(request):
+    return web.json_response({
+        "usage": "METHOD http://127.0.0.1:<gateway port>/connect/<service>/<path>?<query> ; the key is added by Mana, never visible here.",
+        "services": {k: {"base": v["url"], "about": v["about"]} for k, v in SERVICES.items()},
+        "recent": _log[-20:],
+    })
+
+
+async def forward(request, authorized):
+    if not authorized(request):
+        return web.json_response({"error": "not authorized"}, status=401)
+    service = request.match_info["service"]
+    if service not in SERVICES:
+        return web.json_response({"error": f"unknown service {service}", "services": sorted(SERVICES)}, status=404)
+    method = request.method.upper()
+    if method not in METHODS:
+        return web.json_response({"error": f"method {method} not supported"}, status=405)
+    lock = _locks.setdefault((service, method), asyncio.Lock())
+    async with lock:
+        url, headers = await asyncio.to_thread(_proxy, service, method)
+    tail = request.match_info.get("tail", "")
+    target = url + ("/" + tail if tail else "")
+    if request.query_string:
+        target += "?" + request.query_string
+    for h in ("content-type", "accept", "x-github-api-version", "x-ig-app-id", "x-csrftoken", "user-agent", "x-requested-with"):
+        if h in request.headers:
+            headers[h] = request.headers[h]
+    body = await request.read()
+    started = time.time()
+    async with ClientSession(timeout=ClientTimeout(total=600)) as s:
+        async with s.request(method, target, headers=headers, data=body or None, allow_redirects=False) as r:
+            out = web.StreamResponse(status=r.status)
+            for k, v in r.headers.items():
+                if k.lower() not in HOP and not k.lower().startswith("access-control"):
+                    out.headers[k] = v
+            await out.prepare(request)
+            async for chunk in r.content.iter_chunked(65536):
+                await out.write(chunk)
+            await out.write_eof()
+    _log.append({"at": int(started * 1000), "service": service, "method": method, "path": "/" + tail, "status": r.status})
+    del _log[:-200]
+    return out
+
+
+def install(app, authorized):
+    app.router.add_get("/connect", index)
+    app.router.add_route("*", "/connect/{service}", lambda r: forward(r, authorized))
+    app.router.add_route("*", "/connect/{service}/{tail:.*}", lambda r: forward(r, authorized))

@@ -13,7 +13,11 @@ packets, so OpenBot's own TURN relay does not work there. The fork's `MANABOT_*`
 ## Host files (`/opt/manabot-host`, root only, outside the container's reach)
 - `run-container.sh`: the only way to (re)create the container; every docker option is here. Image name in `image`.
 - `check-overlay.sh`: refuses overlays without the WebRTC patch or built for another OpenBot version.
-- `deploy-overlay.sh <overlay.tgz> [--now]`: install a new build; waits for idle agents, verifies, rolls back.
+- `deploy-overlay.sh <overlay.tgz|dir> [--now|--skip-if-busy] [--image IMG]`: install a new build (and image); waits for
+  idle agents, verifies, rolls back overlay and image.
+- `auto-update.sh` + `manabot-auto-update.timer` (hourly) + `auto-update.conf` (`ENABLED=0` pauses): the automatic
+  update, see below. `builder.sh` runs inside its throwaway build container. Status `auto-update.json` (agents read the
+  copy `/opt/manabot/server-update.json`), logs `build.log`, `deploy.log`, `journalctl -u manabot-auto-update`.
 - `verify.sh`: health check (signed in, online, patch loaded, env, keeper, fresh credentials).
 - `webrtc-keeper.py` + `manabot-webrtc-keeper.timer` (every minute): renews Cloudflare TURN credentials (48 h, every
   6 h) through the Mana router pass `router:cloudflare` from the ManaBot hub, and switches `udp`/`proxy` mode:
@@ -21,15 +25,23 @@ packets, so OpenBot's own TURN relay does not work there. The fork's `MANABOT_*`
   Status `webrtc-keeper.json`; log `journalctl -u manabot-webrtc-keeper`.
 - `overlay/<stamp>/` builds, `overlay/current` and `overlay/previous` symlinks; `seccomp.json` (= docker/seccomp.json).
 
-## Changing ManaBot
-1. Change the fork (keep changes outside `mana/` minimal), push to `manabot`.
-2. The sync in Mana (`mana/sandbox/sync.sh`, every 6 h or "Update now") builds the overlay. While
-   `/workspace/manabot/MOVED` exists it does not run anything in the sandbox: it leaves
-   `/tmp/manabot/server-overlay/manabot-overlay-<version>-<commit>.tgz` and reports "server update ready".
-3. Copy that file to the server and run `deploy-overlay.sh`. Never `docker run` by hand and never mount an overlay
-   without the patch: clients would connect and then time out.
-4. A new upstream OpenBot version also needs a new image (`docker/Dockerfile`, `FROM ghcr.io/nightly-labs/openbot:<v>`,
-   built through the proxy) and its name in `/opt/manabot-host/image` before deploying the overlay.
+## Changing ManaBot (automatic)
+1. Change the fork (keep changes outside `mana/` minimal) and push to `manabot`. Nothing else: within the hour
+   `auto-update.sh` notices the new fork head or a new OpenBot release and:
+   - pulls `ghcr.io/nightly-labs/openbot:<latest>` (directly; dockerd needs no proxy for ghcr) and takes its app.asar;
+   - builds in a throwaway container (current manabot image, uid 1500, 3 cores / 6 GB, no ManaBot data mounted):
+     merges the release tag into the fork if needed, `bun install` + `bun run build`, packs the overlay;
+   - for a new OpenBot version builds `manabot:<version>-<commit>` from the fork's `mana/server/docker/Dockerfile`;
+   - deploys with `deploy-overlay.sh --skip-if-busy` (patch check, waits up to 15 min for idle agents else retries
+     next hour, verify, rollback of overlay and image);
+   - pushes an upstream merge to the fork (gateway GitHub connection), notifies Nima in Mana, updates Mana's
+     `config/server-app.json`, keeps only the current and previous overlay and image.
+   A failed target (release + fork head) is not retried until one of them changes; `auto-update.sh --force` retries.
+   `--now` skips the idle wait.
+2. The Mana sync (`mana/sandbox/sync.sh`) does nothing while `/workspace/manabot/MOVED` exists.
+3. Never `docker run` by hand and never mount an overlay without the patch: clients would connect and then time out.
+4. Host files are copied from this folder by hand (root): `install -m 755 *.sh /opt/manabot-host/`, units to
+   `/etc/systemd/system/`. The Dockerfile and entry.sh reach the server only through a new image (new OpenBot version).
 
 Recreating the container drops open connections for about 30 s (clients reconnect by themselves).
 The sandbox copy must never run at the same time (`run-server.sh` refuses while `MOVED` exists).

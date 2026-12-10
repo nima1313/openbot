@@ -15,6 +15,13 @@ mkdir -p "$WORK" "$MANABOT/logs" "$MANABOT/overlay"
 exec 9>"$LOCK"
 flock -n 9 || { echo "[sync] another sync is running"; exit 0; }
 touch "$LOCK"
+# Since ManaBot runs on the trace server (MOVED exists), the server updates itself: mana/server/auto-update.sh
+# follows the releases and the fork, builds, deploys and pushes merges. This sync must not compete with it.
+if [ -e "$MANABOT/MOVED" ]; then
+  echo "[sync] ManaBot runs on the trace server; it updates itself there (manabot-auto-update.timer). Nothing to do here."
+  python3 "$MANABOT/bin/sync-state.py" result=on-server message="Updates run on the trace server (hourly auto-update)"
+  exit 0
+fi
 now() { date +%s%3N; }
 record() { python3 "$MANABOT/bin/sync-state.py" "$@"; }
 

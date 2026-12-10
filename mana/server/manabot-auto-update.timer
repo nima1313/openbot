@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the ManaBot auto-update every hour
+
+[Timer]
+OnBootSec=20min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

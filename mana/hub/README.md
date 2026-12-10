@@ -14,6 +14,15 @@ Hub server (/opt/manahub)                         Mana account N (its sandbox)
   OpenBot agents: one per account, custom provider http://127.0.0.1:<gateway port>/v1
 ```
 
+## Filtered hosts (the trace server setup)
+When the hub's host can neither accept connections from Mana nor reach Mana itself (an Iranian IP: Google, which
+hosts Mana, refuses it, and Cloudflare Tunnels drop there), two Cloudflare Workers carry the traffic over plain HTTPS:
+- `relay/worker.js` (`manahub-relay`): the hub's Mana pass calls go out through it (`HUB_MANA_RELAY`, `HUB_MANA_RELAY_KEY`).
+- `relay/door.js` (`manahub-door`, with a Durable Object): helpers and remote admins call `https://<door>/hub/...`; the hub
+  long-polls the door and answers (`HUB_DOOR_URL`). Unanswered items are resent; the hub skips duplicates.
+- Connections are never reused there (`MANABOT_FRESH_CONNECTIONS=1`): idle keep-alive connections die silently.
+Typical latency: an order about 1 s, a short model call 1 to 3 s. Responses are buffered, not streamed, through the door.
+
 ## Install on the hub server
 1. `sudo mana/hub/install-hub.sh` (Python 3.10+, systemd). Settings: `/opt/manahub/env`
    (`HTTPS_PROXY=` when the server cannot reach `https://server-prod.mana.space` directly).
@@ -30,7 +39,7 @@ Hub server (/opt/manahub)                         Mana account N (its sandbox)
 4. In OpenBot on the hub: add a custom OpenAI-compatible provider per account with that URL and the key in
    `gateway_key_file`, and give the account's agent that provider.
 
-## Use it (hub agents)
+## Use it (hub agents, or from Mana with HUB_URL=https://<door>/hub and HUB_ADMIN_KEY_FILE)
 `manahub sessions [acct]`, `manahub messages acct SID`, `manahub send acct SID 'text'`, `manahub stop acct SID`,
 `manahub sh acct 'cmd'`, `manahub order acct data.read '{"path":"<uid>/file-system/..."}'`, `manahub audit`.
 Set `HUB_ACTOR=<agent name>` so the audit log shows who acted. Orders run with the account owner's rights.

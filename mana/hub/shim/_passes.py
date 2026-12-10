@@ -1,6 +1,10 @@
 """Hub shim: Mana passes pushed by an account's helper, read from $HUB_PASSES (JSON, re-read on change)."""
 import json, os, time
 
+MANA = "https://server-prod.mana.space"
+RELAY = os.environ.get("HUB_MANA_RELAY", "").rstrip("/")        # e.g. https://manahub-relay.<sub>.workers.dev
+RELAY_KEY = os.environ.get("HUB_MANA_RELAY_KEY", "")
+
 _cache = {"mtime": None, "data": {}}
 
 
@@ -33,7 +37,8 @@ class PassUrl:
 
     @property
     def url(self):
-        return self._get()["url"]
+        u = self._get()["url"]
+        return RELAY + u[len(MANA):] if RELAY and u.startswith(MANA) else u
 
     @property
     def ws_url(self):
@@ -42,7 +47,10 @@ class PassUrl:
 
     @property
     def headers(self):
-        return {"X-Mana-Authorization": f"Bearer {self._get()['key']}"}
+        h = {"X-Mana-Authorization": f"Bearer {self._get()['key']}"}
+        if RELAY and RELAY_KEY:
+            h["x-relay-key"] = RELAY_KEY
+        return h
 
     @property
     def expires_at(self):

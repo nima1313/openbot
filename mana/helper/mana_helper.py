@@ -28,7 +28,7 @@ for p in ("/opt/sandbox_libs", "/workspace"):
         sys.path.append(p)
 import requests
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 HOME = Path(os.environ.get("MANA_HUB_HOME", "/workspace/.mana-hub"))
 CONFIG = HOME / "config.json"
 STATE = HOME / "state.json"
@@ -287,9 +287,13 @@ def order_worker(hub, order):
 
 
 def orders_loop(hub, stop):
+    seen = []                                   # the hub may redeliver an order whose delivery looked lost
     while not stop.is_set():
         try:
             for o in hub.get("/api/helper/orders?wait=25", timeout=60).get("orders", []):
+                if o["id"] in seen:
+                    continue
+                seen = (seen + [o["id"]])[-500:]
                 log("order", o["id"], o["kind"])
                 threading.Thread(target=order_worker, args=(hub, o), daemon=True).start()
         except Exception as exc:

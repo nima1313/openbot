@@ -11,7 +11,7 @@ import asyncio, json, os, secrets, sys, time, uuid
 from collections import OrderedDict
 from pathlib import Path
 
-from aiohttp import web, ClientSession, ClientTimeout
+from aiohttp import web, ClientSession, ClientTimeout, TCPConnector
 
 import mana_router
 
@@ -574,7 +574,10 @@ async def flusher(app):
             except Exception as exc:
                 print("flush failed", exc, file=sys.stderr)
     task = asyncio.create_task(loop())
-    app["session"] = ClientSession(timeout=ClientTimeout(total=None, sock_read=900), trust_env=True)
+    # MANABOT_FRESH_CONNECTIONS=1 (the hub on a filtered network): no keep-alive, since idle connections die silently there.
+    fresh = os.environ.get("MANABOT_FRESH_CONNECTIONS") == "1"
+    app["session"] = ClientSession(timeout=ClientTimeout(total=None, sock_read=900), trust_env=True,
+                                   connector=TCPConnector(force_close=True) if fresh else None)
     yield
     task.cancel()
     await app["session"].close()

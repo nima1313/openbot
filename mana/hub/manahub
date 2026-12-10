@@ -10,20 +10,22 @@
   manahub messages ACCOUNT SESSION_ID [--last N]    # recent chat messages of a session
   manahub stop ACCOUNT SESSION_ID                   # stop running work in a session
   manahub get ORDER_ID | audit [N]
-Env: HUB_URL (default http://127.0.0.1:8790), HUB_HOME (default /opt/manahub; admin key in HUB_HOME/admin-key),
+Env: HUB_URL (default http://127.0.0.1:8790; from elsewhere https://<door>/hub), HUB_ADMIN_KEY_FILE
+     (default HUB_HOME/admin-key, HUB_HOME default /opt/manahub),
      HUB_ACTOR (who is acting, written to the audit log; set it to the agent's name).
 """
 import json, os, sys, urllib.request, urllib.error
 from pathlib import Path
 
 URL = os.environ.get("HUB_URL", "http://127.0.0.1:8790").rstrip("/")
-KEY = Path(os.environ.get("HUB_HOME", "/opt/manahub"), "admin-key").read_text().strip()
+KEY = Path(os.environ.get("HUB_ADMIN_KEY_FILE") or Path(os.environ.get("HUB_HOME", "/opt/manahub"), "admin-key")).read_text().strip()
+HOP_WAIT = 50     # through the door (Cloudflare) one request may wait 90 s at most: wait in steps
 ACTOR = os.environ.get("HUB_ACTOR", os.environ.get("USER", "admin"))
 
 
 def call(method, path, body=None, timeout=960):
     req = urllib.request.Request(URL + path, method=method, data=None if body is None else json.dumps(body).encode(),
-                                 headers={"Authorization": "Bearer " + KEY, "X-Actor": ACTOR,
+                                 headers={"Authorization": "Bearer " + KEY, "X-Actor": ACTOR, "User-Agent": "manahub/1.0",
                                           "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -46,7 +48,13 @@ def out(x):
 
 
 def order(acct, kind, a, wait):
-    return call("POST", "/api/admin/orders", {"account": acct, "kind": kind, "args": a, "wait": wait})
+    import time
+    deadline = time.time() + wait
+    r = call("POST", "/api/admin/orders", {"account": acct, "kind": kind, "args": a, "wait": min(wait, HOP_WAIT)})
+    while r["status"] in ("queued", "taken") and time.time() < deadline:
+        time.sleep(2)
+        r = call("GET", f"/api/admin/orders/{r['id']}")
+    return r
 
 
 def main(argv):

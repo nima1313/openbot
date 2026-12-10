@@ -27,6 +27,7 @@ HOST = os.environ.get("HUB_HOST", "127.0.0.1")
 GW_BASE_PORT = int(os.environ.get("HUB_GATEWAY_BASE_PORT", "8800"))
 PYTHON = os.environ.get("HUB_PYTHON", sys.executable)
 ORDER_TTL = 24 * 3600
+REDELIVER = 75             # seconds; longer than one helper long-poll round trip
 PASS_ORIGIN = os.environ.get("HUB_PASS_ORIGIN", "https://server-prod.mana.space/")  # passes may only point here
 HOME.mkdir(parents=True, exist_ok=True)
 (HOME / "accounts").mkdir(exist_ok=True)
@@ -115,6 +116,7 @@ def start_gateway(acct, port, uid=""):
     (d / "gateway-state" / "port").write_text(str(port))
     env = {**os.environ, "MANABOT_HOME": str(d), "MANABOT_GATEWAY_PORT": str(port), "MANABOT_OWNER_UID": "",
            "HUB_PASSES": str(d / "passes.json"),
+           "MANABOT_FRESH_CONNECTIONS": os.environ.get("MANABOT_FRESH_CONNECTIONS", "1" if os.environ.get("HUB_MANA_RELAY") else "0"),
            "PYTHONPATH": os.pathsep.join([str(CODE / "shim"), str(GATEWAY.parent)])}
     log = open(d / "gateway.log", "ab")
     GATEWAYS[acct] = subprocess.Popen([PYTHON, str(GATEWAY)], env=env, stdout=log, stderr=log,
@@ -246,10 +248,16 @@ async def helper_orders(request):
     wait = min(float(request.query.get("wait", "25")), 50)
     deadline = time.time() + wait
     while True:
+        ev = order_event(acct)
+        ev.clear()                      # before the check, so an order queued meanwhile still wakes us
         with db() as c:
-            c.execute("UPDATE orders SET status='expired' WHERE status='queued' AND created < ?", (now() - ORDER_TTL,))
-            rows = c.execute("SELECT id, kind, args FROM orders WHERE account=? AND status='queued' ORDER BY id LIMIT 10",
-                             (acct,)).fetchall()
+            c.execute("UPDATE orders SET status='expired' WHERE status IN ('queued','taken') AND created < ?",
+                      (now() - ORDER_TTL,))
+            # 'taken' without a result for REDELIVER s: the answer to the helper was probably lost; send it again
+            # (the helper skips ids it has already run).
+            rows = c.execute("SELECT id, kind, args FROM orders WHERE account=? AND (status='queued' OR "
+                             "(status='taken' AND taken < ?)) ORDER BY id LIMIT 10",
+                             (acct, now() - REDELIVER)).fetchall()
             for r in rows:
                 c.execute("UPDATE orders SET status='taken', taken=? WHERE id=?", (now(), r["id"]))
         if rows:
@@ -258,8 +266,6 @@ async def helper_orders(request):
         left = deadline - time.time()
         if left <= 0:
             return web.json_response({"orders": []})
-        ev = order_event(acct)
-        ev.clear()
         try:
             await asyncio.wait_for(ev.wait(), timeout=left)
         except asyncio.TimeoutError:
@@ -397,9 +403,82 @@ async def health(request):
     return web.json_response({"ok": True, "time": now()})
 
 
+# ---------------------------------------------------------------- door (reverse tunnel through relay/door.js)
+
+DOOR = os.environ.get("HUB_DOOR_URL", "").rstrip("/")          # e.g. https://manahub-door.<sub>.workers.dev
+DOOR_KEY = os.environ.get("HUB_DOOR_KEY") or os.environ.get("HUB_MANA_RELAY_KEY", "")
+
+
+async def door_client(app):
+    """Long-polls the door for helper requests, answers them from this hub's own API. Outbound HTTPS only."""
+    import base64
+    from aiohttp import ClientSession, ClientTimeout
+    if not DOOR:
+        yield
+        return
+    hdr = {"x-relay-key": DOOR_KEY}
+    local = f"http://127.0.0.1:{PORT}"
+    busy, done = set(), {}            # the door resends items whose answer looked lost: skip running ones,
+                                      # re-push finished ones from this small cache
+
+    async def push(s, out):
+        for attempt in range(3):
+            try:
+                async with s.post(DOOR + "/door/push", json=out, headers=hdr, timeout=ClientTimeout(total=20)) as r:
+                    await r.read()
+                    return
+            except Exception:
+                await asyncio.sleep(1 + attempt)
+
+    async def answer(s, item):
+        if item["id"] in busy:
+            return
+        if item["id"] in done:
+            return await push(s, done[item["id"]])
+        busy.add(item["id"])
+        try:
+            body = base64.b64decode(item.get("body") or "")
+            async with s.request(item["method"], local + item["path"], headers=item.get("headers") or {},
+                                 data=body or None, timeout=ClientTimeout(total=120)) as r:
+                out = {"id": item["id"], "status": r.status, "body": base64.b64encode(await r.read()).decode(),
+                       "headers": {"content-type": r.headers.get("content-type", "application/json")}}
+        except Exception as exc:
+            out = {"id": item["id"], "status": 502, "headers": {"content-type": "text/plain"},
+                   "body": base64.b64encode(f"hub error: {exc}".encode()).decode()}
+        busy.discard(item["id"])
+        done[item["id"]] = out
+        while len(done) > 200:
+            done.pop(next(iter(done)))
+        await push(s, out)
+
+    async def loop():
+        # A fresh connection per call: on filtered networks idle keep-alive connections die silently and a request
+        # sent on one hangs until its timeout.
+        from aiohttp import TCPConnector
+        async with ClientSession(trust_env=True, connector=TCPConnector(force_close=True)) as s:
+            while True:
+                try:
+                    async with s.post(DOOR + "/door/pull", headers=hdr, timeout=ClientTimeout(total=25)) as r:
+                        if r.status != 200:
+                            raise RuntimeError(f"door said {r.status}: {(await r.text())[:200]}")
+                        items = await r.json()
+                    for item in items:
+                        asyncio.create_task(answer(s, item))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    print("door:", exc, file=sys.stderr, flush=True)
+                    await asyncio.sleep(3)
+
+    task = asyncio.create_task(loop())
+    yield
+    task.cancel()
+
+
 def main():
     app = web.Application(client_max_size=32 * 1024 * 1024)
     app.cleanup_ctx.append(gateway_watch)
+    app.cleanup_ctx.append(door_client)
     r = app.router
     r.add_get("/healthz", health)
     r.add_post("/api/helper/hello", helper_hello)

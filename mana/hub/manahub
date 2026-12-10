@@ -52,7 +52,7 @@ def order(acct, kind, a, wait):
     import time
     deadline = time.time() + wait
     r = call("POST", "/api/admin/orders", {"account": acct, "kind": kind, "args": a, "wait": min(wait, HOP_WAIT)})
-    while r["status"] in ("queued", "taken") and time.time() < deadline:
+    while r["status"] in ("queued", "taken", "running") and time.time() < deadline:
         time.sleep(2)
         r = call("GET", f"/api/admin/orders/{r['id']}")
     return r

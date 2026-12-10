@@ -28,6 +28,14 @@ GW_BASE_PORT = int(os.environ.get("HUB_GATEWAY_BASE_PORT", "8800"))
 PYTHON = os.environ.get("HUB_PYTHON", sys.executable)
 ORDER_TTL = 24 * 3600
 REDELIVER = 75             # seconds; longer than one helper long-poll round trip
+MIN_ORDER_HELPER = os.environ.get("HUB_MIN_ORDER_HELPER", "1.0.3")   # older helpers sync but get no orders
+
+
+def vtuple(v):
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return (0,)
 PASS_ORIGIN = os.environ.get("HUB_PASS_ORIGIN", "https://server-prod.mana.space/")  # passes may only point here
 HOME.mkdir(parents=True, exist_ok=True)
 (HOME / "accounts").mkdir(exist_ok=True)
@@ -250,11 +258,15 @@ async def helper_orders(request):
     acct = helper_account(request)
     wait = min(float(request.query.get("wait", "25")), 50)
     deadline = time.time() + wait
+    if vtuple(request.headers.get("X-Helper-Version", "0")) < vtuple(MIN_ORDER_HELPER):
+        # an outdated copy (e.g. one bundled in an older Studio) next to a current helper: it may sync, not run orders
+        await asyncio.sleep(wait)
+        return web.json_response({"orders": [], "note": f"helper too old for orders (need {MIN_ORDER_HELPER})"})
     while True:
         ev = order_event(acct)
         ev.clear()                      # before the check, so an order queued meanwhile still wakes us
         with db() as c:
-            c.execute("UPDATE orders SET status='expired' WHERE status IN ('queued','taken') AND created < ?",
+            c.execute("UPDATE orders SET status='expired' WHERE status IN ('queued','taken','running') AND created < ?",
                       (now() - ORDER_TTL,))
             # 'taken' without a result for REDELIVER s: the answer to the helper was probably lost; send it again
             # (the helper skips ids it has already run).
@@ -273,6 +285,15 @@ async def helper_orders(request):
             await asyncio.wait_for(ev.wait(), timeout=left)
         except asyncio.TimeoutError:
             pass
+
+
+async def helper_started(request):
+    """The helper confirms it began an order: from then on it is never redelivered."""
+    acct = helper_account(request)
+    with db() as c:
+        c.execute("UPDATE orders SET status='running' WHERE id=? AND account=? AND status='taken'",
+                  (int(request.match_info["id"]), acct))
+    return web.json_response({"ok": True})
 
 
 async def helper_result(request):
@@ -548,6 +569,7 @@ def main():
     r.add_post("/api/helper/passes", helper_passes)
     r.add_post("/api/helper/sync", helper_sync)
     r.add_get("/api/helper/orders", helper_orders)
+    r.add_post("/api/helper/orders/{id}/started", helper_started)
     r.add_post("/api/helper/orders/{id}/result", helper_result)
     r.add_get("/api/admin/accounts", admin_accounts)
     r.add_post("/api/admin/accounts", admin_add_account)

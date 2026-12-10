@@ -36,7 +36,10 @@ packets, so OpenBot's own TURN relay does not work there. The fork's `MANABOT_*`
      next hour, verify, rollback of overlay and image);
    - pushes an upstream merge to the fork (gateway GitHub connection), notifies Nima in Mana, updates Mana's
      `config/server-app.json`, keeps only the current and previous overlay and image.
+   A fork commit that only changes files under `mana/` (same OpenBot version) needs no rebuild: it is recorded, and
+   ManaBot is not restarted. Host scripts in `mana/server/` still have to be installed by hand (point 4).
    A failed target (release + fork head) is not retried until one of them changes; `auto-update.sh --force` retries.
+   Logs for agents: `/opt/manabot/logs/auto-update-build.log` and `auto-update-deploy.log`.
    `--now` skips the idle wait.
 2. The Mana sync (`mana/sandbox/sync.sh`) does nothing while `/workspace/manabot/MOVED` exists.
 3. Never `docker run` by hand and never mount an overlay without the patch: clients would connect and then time out.

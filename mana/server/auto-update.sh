@@ -8,7 +8,7 @@
 #  4. Pushes an upstream merge to the fork, notifies Nima in Mana, records the result.
 # A pair that failed is not retried until the fork or the release changes (or --force).
 # Usage: auto-update.sh [--force] [--now] [--build-only]    Pause: ENABLED=0 in /opt/manabot-host/auto-update.conf
-# Status: /opt/manabot-host/auto-update.json (copy readable by agents: /opt/manabot/server-update.json)
+# Status: /opt/manabot-host/auto-update.json (copy readable by agents: /opt/manabot/server-update.json; logs in /opt/manabot/logs/auto-update-*.log)
 set -uo pipefail
 H=/opt/manabot-host; B=$H/build; M=/opt/manabot; P=http://127.0.0.1:10808
 STATE=$H/auto-update.json
@@ -56,7 +56,12 @@ notify() {
   docker exec -u 1500 manabot mana-run --timeout 60 \
     "cd /workspace && /workspace/.venv/bin/python /workspace/manabot/bin/notify.py '$1' '$2'" >/dev/null 2>&1 || true
 }
-fail() { record result="$1" message="$2" failed.target="$target" failed.message="$2"; notify "$3" "$4"; echo "[auto-update] $1: $2"; exit 1; }
+# Copies of the logs for agents (no secrets in them): /opt/manabot/logs/auto-update-{build,deploy}.log
+publish_logs() {
+  for f in build deploy-last; do [ -f $H/$f.log ] && tail -c 200000 $H/$f.log > $M/logs/auto-update-${f%-last}.log 2>/dev/null; done
+  chmod 644 $M/logs/auto-update-*.log 2>/dev/null; true
+}
+fail() { publish_logs; record result="$1" message="$2" failed.target="$target" failed.message="$2"; notify "$3" "$4"; echo "[auto-update] $1: $2"; exit 1; }
 
 latest=$(curl -fsS -m 30 -x $P https://api.github.com/repos/nightly-labs/openbot/releases/latest |
   python3 -c 'import json,sys;print(json.load(sys.stdin)["tag_name"].lstrip("v"))') ||
@@ -85,6 +90,19 @@ fi
 if [ -z "$force" ] && [ "$(get failed.target)" = "$target" ]; then
   echo "[auto-update] $target failed before ($(get failed.message)); waiting for a new fork commit or release (or --force)"
   exit 0
+fi
+# Same OpenBot version and only files under mana/ changed in the fork (scripts, docs): the app is the same, so no
+# rebuild or restart. Asked through the gateway's GitHub connection; on any doubt it builds.
+dep_fork=$(get deployed.forkHead)
+if [ -z "$force" ] && [ "$(get deployed.version)" = "$latest" ] && [ -n "$dep_fork" ]; then
+  only_mana=$(curl -fsS -m 30 "http://127.0.0.1:50455/connect/github/repos/nima1313/openbot/compare/$dep_fork...$fork" |
+    python3 -c 'import json,sys
+d=json.load(sys.stdin); f=[x["filename"] for x in d.get("files",[])]
+print("yes" if d.get("status")=="ahead" and f and len(f)<300 and all(n.startswith("mana/") for n in f) else "no")' 2>/dev/null)
+  if [ "$only_mana" = yes ]; then
+    record result=up-to-date target="$target" deployed.forkHead="$fork" message="fork ${fork:0:7} changes only mana/ files; app unchanged, no restart"
+    echo "[auto-update] fork ${fork:0:7} changes only mana/ files; nothing to deploy"; exit 0
+  fi
 fi
 echo "[auto-update] deployed $dep_target, target $target"
 record result=building target="$target" message=""
@@ -137,6 +155,7 @@ if [ "$latest" != "$cur_ver" ]; then
 fi
 
 if [ -n "$build_only" ]; then
+  publish_logs
   record result=built message="built $target as ${commit:0:7} (--build-only: not deployed)"
   echo "[auto-update] built $target as ${commit:0:7} on $img; not deployed (--build-only)"; exit 0
 fi
@@ -145,6 +164,7 @@ bash $H/deploy-overlay.sh $B/out $now --image "$img" > $H/deploy-last.log 2>&1
 rc=$?
 cat $H/deploy-last.log >> $H/deploy.log
 if [ $rc = 75 ]; then
+  publish_logs
   record result=waiting-for-agents message="built; agents were busy for 15 minutes, retrying next hour"
   echo "[auto-update] agents busy; retry next run"; exit 0
 elif [ $rc != 0 ]; then
@@ -187,4 +207,5 @@ if [ "$latest" != "$cur_ver" ]; then
 else
   notify "ManaBot updated" "The trace server deployed the fork at ${commit:0:7} (OpenBot $latest); health check passed."
 fi
+publish_logs
 echo "[auto-update] deployed $target as ${commit:0:7} on $img"

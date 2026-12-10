@@ -1,11 +1,14 @@
-# ManaBot gateway guard: 127.0.0.1:50455 acts as Nima (Mana credits, GitHub, Cloudflare, Instagram) for any local
-# caller without a key. Only ManaBot's own user (uid 1500: the manabot container and its build container) and root
-# (host scripts) may connect; every other local process (trace-agent, other users) gets a TCP reset.
+# ManaBot port guard (manabot-port-guard.service).
+# 50455 gateway: acts as Nima (Mana credits, GitHub, Cloudflare, Instagram). Only ManaBot's user (uid 1500: the manabot
+#   container and its build container) and root (host scripts) may connect.
+# 50470 laptop relay (Studio): also the host user "relay" (uid 994), whose SSH key may only forward to this port.
+# Every other local process (trace-agent, other users) gets a TCP reset.
 table inet manabot_guard
 flush table inet manabot_guard
 table inet manabot_guard {
   chain output {
     type filter hook output priority 0; policy accept;
     oif "lo" tcp dport 50455 meta skuid != { 0, 1500 } counter reject with tcp reset
+    oif "lo" tcp dport 50470 meta skuid != { 0, 1500, 994 } counter reject with tcp reset
   }
 }

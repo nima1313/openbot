@@ -101,6 +101,12 @@ def candidates(pinned=None):
     return awake or known()          # everyone resting: try them all anyway
 
 
+def transient(status, text):
+    """A refusal that a second try usually fixes: Mana's symbolic proxy sometimes answers 403 "Proxying to
+    local/private addresses is not allowed" for a moment, and 502/503/504 come from a busy proxy or relay."""
+    return status in (502, 503, 504) or (status == 403 and "local/private addresses" in (text or "")[:4000].lower())
+
+
 def failover_reason(status, text):
     """Why another account should take this call, or None. Only before anything was sent to the client."""
     t = (text or "")[:4000].lower()
@@ -108,6 +114,8 @@ def failover_reason(status, text):
         return "credits"
     if "mana pass" in t or status in (401, 407):
         return "pass"
+    if transient(status, text):
+        return "other"
     return None
 
 

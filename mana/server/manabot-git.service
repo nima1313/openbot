@@ -1,0 +1,25 @@
+[Unit]
+Description=ManaBot git gateway (agents' git to GitHub as nima1313; no deletes, no force pushes)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=manabot-git
+Group=manabot-git
+ExecStart=/usr/bin/python3 /opt/manabot-host/manabot-git.py
+Environment=MANABOT_GIT_PORT=50480
+Environment=https_proxy=http://127.0.0.1:10808
+Environment=no_proxy=127.0.0.1,localhost
+StateDirectory=manabot-git
+StateDirectoryMode=0700
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadOnlyPaths=/etc/manabot-git
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

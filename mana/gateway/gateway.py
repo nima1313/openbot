@@ -578,11 +578,19 @@ def spread(handler):
             return error_response(404, f"No Mana account '{pinned}' here. Known: " + ", ".join(accounts.known()))
         response = None
         for acct in accounts.candidates(pinned):
-            token = accounts.ACCOUNT.set(acct)
-            try:
-                response = await handler(request)
-            finally:
-                accounts.ACCOUNT.reset(token)
+            for attempt in (1, 2):
+                token = accounts.ACCOUNT.set(acct)
+                try:
+                    response = await handler(request)
+                finally:
+                    accounts.ACCOUNT.reset(token)
+                # A short blip (e.g. Mana's proxy answering "local/private addresses" for a moment): same account
+                # once more after 1 s, so it does not rest 5 minutes and the agent's turn does not die.
+                if attempt == 2 or response.prepared or response.status < 400 \
+                        or not accounts.transient(response.status, getattr(response, "text", None)):
+                    break
+                print(f"accounts: {acct} answered {response.status} (transient), retrying once", file=sys.stderr, flush=True)
+                await asyncio.sleep(1)
             if pinned or response.prepared or response.status < 400:
                 break
             reason = accounts.failover_reason(response.status, getattr(response, "text", None))

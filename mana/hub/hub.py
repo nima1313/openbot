@@ -177,7 +177,7 @@ def admin(request):
 
 # ---------------------------------------------------------------- helper API
 
-ROUTER_PROVIDERS = [p for p in os.environ.get("HUB_ROUTER_PROVIDERS", "anthropic,openai").split(",") if p]
+ROUTER_PROVIDERS = [p for p in os.environ.get("HUB_ROUTER_PROVIDERS", "anthropic,openai,cloudflare").split(",") if p]
 
 
 def wanted_passes():

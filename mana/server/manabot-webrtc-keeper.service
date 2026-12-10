@@ -1,0 +1,8 @@
+[Unit]
+Description=ManaBot WebRTC keeper (Cloudflare TURN credentials + UDP/proxy failover)
+After=network-online.target trace-xray.service manahub.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/manabot-host/webrtc-keeper.py
+TimeoutStartSec=90

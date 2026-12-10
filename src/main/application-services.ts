@@ -1527,7 +1527,11 @@ export async function createApplicationServices({
   const developmentUrl = process.env.ELECTRON_RENDERER_URL;
   const teamWebRtcBridge = new TeamWebRtcBridge({
     developmentUrl: developmentUrl ?? null,
-    iceTransportPolicy: developmentUrl && process.env.OPENBOT_DEV_ICE_TRANSPORT_POLICY === "relay" ? "relay" : "all",
+    iceTransportPolicy:
+      (developmentUrl && process.env.OPENBOT_DEV_ICE_TRANSPORT_POLICY === "relay") ||
+      process.env.MANABOT_ICE_TRANSPORT_POLICY === "relay"
+        ? "relay"
+        : "all",
   });
   teamWebRtcBridge.on("accountProfileChanged", refreshAccountProfile);
   teardown.push(TEARDOWN_ORDER.teamWebRtcBridge, "the team WebRTC bridge", () =>

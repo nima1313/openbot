@@ -85,7 +85,8 @@ async def status(request):
     except Exception:
         sync = None
     return web.json_response({"openbot": openbot, "daemons": supervisor_state(), "gateway": gateway_stats(),
-                              "app": app_config, "sync": sync, "disk": disk(), "at": int(time.time() * 1000)})
+                              "app": app_config, "sync": sync, "disk": disk(), "at": int(time.time() * 1000),
+                              "moved": (MANABOT / "MOVED").exists()})
 
 
 async def login_start(request):
@@ -118,6 +119,8 @@ async def restart(request):
     target = body.get("service", "manabot-server")
     if target not in ("manabot-server", "manabot-gateway"):
         raise web.HTTPBadRequest()
+    if (MANABOT / "MOVED").exists():
+        return web.json_response({"error": "ManaBot runs on the trace server now; restarting the sandbox copy would run it twice."}, status=409)
     proc = await asyncio.create_subprocess_exec("supervisorctl", "restart", target,
                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     out, _ = await proc.communicate()

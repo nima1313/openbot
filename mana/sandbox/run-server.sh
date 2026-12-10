@@ -9,6 +9,8 @@ export HOME="$MANABOT/home"
 export XDG_RUNTIME_DIR="$HOME/.run"
 export LANG=C.UTF-8
 log() { echo "[manabot] $*" >&2; }
+# ManaBot now runs on the trace server: never start a second copy here (it would run the same agents and routines twice).
+if [ -e "$MANABOT/MOVED" ]; then log "ManaBot moved to the trace server ($MANABOT/MOVED); not starting here."; sleep 3600; exit 0; fi
 
 bash "$MANABOT/bin/ensure-packages.sh"
 version=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$CONFIG")

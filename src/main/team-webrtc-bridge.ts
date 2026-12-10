@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { RemoteDesktopIceServer } from "@openbot/contracts/ipc";
 import { type IceServer, SIGNAL_HOME_WATCH_CAPABILITY } from "@openbot/contracts/signal-protocol/messages";
@@ -110,9 +111,11 @@ type BridgeCommand =
       token: string;
       peer: "host" | "client";
       iceTransportPolicy: "all" | "relay";
+      iceServersOverride?: IceServer[];
       privateNetwork?: boolean;
       waitForHost?: boolean;
     }
+  | { type: "set-ice-override"; peerId: string; iceServers: IceServer[] }
   | { type: "prepare-signal"; peerId: string; signalUrl: string }
   | { type: "move-signal"; peerId: string; signalUrl: string; token: string }
   | { type: "set-private-network"; peerId: string; privateNetwork: boolean }
@@ -148,6 +151,9 @@ export class TeamWebRtcBridge extends EventEmitter<TeamWebRtcBridgeEvents> {
   #stopping: Deferred.Deferred<void, RemoteWorkflowError> | null = null;
   readonly #iceServers = new Map<string, RemoteDesktopIceServer[]>();
   readonly #peers = new Set<string>();
+  #manaIceTimer: NodeJS.Timeout | null = null;
+  #manaIceStamp = manaIceServersStamp();
+  #manaWebRtcMode: "udp" | "proxy" | null = null;
   #lostWindow: BrowserWindow | null = null;
 
   constructor(options: TeamWebRtcBridgeOptions = {}) {
@@ -182,8 +188,56 @@ export class TeamWebRtcBridge extends EventEmitter<TeamWebRtcBridgeEvents> {
   ) {
     yield* this.start();
     this.#peers.add(input.peerId);
-    yield* this.#command({ type: "connect", ...input, iceTransportPolicy: this.#options.iceTransportPolicy ?? "all" });
+    const iceServersOverride = manaIceServersOverride();
+    yield* this.#command({
+      type: "connect",
+      ...input,
+      iceTransportPolicy: this.#options.iceTransportPolicy ?? "all",
+      ...(iceServersOverride ? { iceServersOverride } : {}),
+    });
+    this.#watchManaIceServers();
   }).bind(this);
+
+  // ManaBot: MANABOT_WEBRTC_MODE_FILE says "udp" (default) or "proxy". In proxy mode WebRTC may only use TCP through
+  // the proxy (MANABOT_WEBRTC_PROXY), i.e. TURN over TCP/TLS tunnelled by the server's outbound proxy. New peer
+  // connections follow the current mode; existing ones keep theirs until they reconnect.
+  #applyManaWebRtcMode(force = false): void {
+    const window = this.#window;
+    if (!window || window.isDestroyed() || !process.env.MANABOT_WEBRTC_MODE_FILE) return;
+    const mode = manaWebRtcMode();
+    if (!force && mode === this.#manaWebRtcMode) return;
+    try {
+      window.webContents.setWebRTCIPHandlingPolicy(mode === "proxy" ? "disable_non_proxied_udp" : "default");
+      const proxy = process.env.MANABOT_WEBRTC_PROXY;
+      if (mode === "proxy" && proxy)
+        void window.webContents.session
+          .setProxy({ proxyRules: proxy, proxyBypassRules: "<local>" })
+          .catch((error) => logger.warn(`ManaBot WebRTC proxy was not set: ${String(error)}`));
+      if (mode !== this.#manaWebRtcMode) logger.info(`ManaBot WebRTC mode: ${mode}.`);
+      this.#manaWebRtcMode = mode;
+    } catch (error) {
+      logger.warn(`ManaBot WebRTC mode was not applied: ${String(error)}`);
+    }
+  }
+
+  // ManaBot: when MANABOT_ICE_SERVERS_FILE changes (renewed TURN credentials), hand the new list to every peer.
+  #watchManaIceServers(): void {
+    if (this.#manaIceTimer || !(process.env.MANABOT_ICE_SERVERS_FILE || process.env.MANABOT_WEBRTC_MODE_FILE)) return;
+    this.#manaIceTimer = setInterval(() => {
+      this.#applyManaWebRtcMode();
+      const stamp = manaIceServersStamp();
+      if (stamp === this.#manaIceStamp) return;
+      const iceServers = manaIceServersOverride();
+      if (!iceServers) return;
+      this.#manaIceStamp = stamp;
+      for (const peerId of this.#peers)
+        void Effect.runPromise(this.#command({ type: "set-ice-override", peerId, iceServers })).catch((error) =>
+          logger.warn(`ManaBot ICE servers were not applied: ${String(error)}`),
+        );
+      logger.info(`ManaBot ICE servers renewed (${iceServers.length} entries).`);
+    }, 60_000);
+    this.#manaIceTimer.unref();
+  }
 
   readonly moveSignal = Effect.fn("TeamWebRtcBridge.moveSignal")(function* (
     this: TeamWebRtcBridge,
@@ -315,6 +369,9 @@ export class TeamWebRtcBridge extends EventEmitter<TeamWebRtcBridgeEvents> {
         }),
     );
     this.#window = window;
+    this.#manaWebRtcMode = null;
+    this.#applyManaWebRtcMode(true);
+    this.#watchManaIceServers();
     this.#lostWindow?.destroy();
     this.#lostWindow = null;
     yield* remoteDecode(() => window.webContents.setWindowOpenHandler(() => ({ action: "deny" })));
@@ -525,5 +582,58 @@ export class TeamWebRtcBridge extends EventEmitter<TeamWebRtcBridgeEvents> {
         message.message ?? sourceText("error.remote.webRtcFailed"),
         message.terminal === true,
       );
+  }
+}
+
+// ManaBot: optional ICE servers that replace the signal server's list, from a JSON file (array of RTCIceServer,
+// or {iceServers: [...]} as Cloudflare returns it).
+const manaIceServerSchema = z.object({
+  urls: z.union([z.string(), z.array(z.string())]),
+  username: z.string().optional(),
+  credential: z.string().optional(),
+});
+const manaIceFileSchema = z.union([
+  z.array(manaIceServerSchema),
+  z.object({ iceServers: z.array(manaIceServerSchema) }),
+]);
+const manaModeFileSchema = z.object({ mode: z.string() });
+
+function manaIceServersOverride(): IceServer[] | undefined {
+  const file = process.env.MANABOT_ICE_SERVERS_FILE;
+  if (!file) return undefined;
+  try {
+    const result = manaIceFileSchema.safeParse(JSON.parse(readFileSync(file, "utf8")));
+    if (!result.success) {
+      logger.warn("ManaBot ICE servers file has an unexpected shape.");
+      return undefined;
+    }
+    const list = Array.isArray(result.data) ? result.data : result.data.iceServers;
+    return list.length > 0 ? list : undefined;
+  } catch (error) {
+    logger.warn(`ManaBot ICE servers file is unreadable: ${String(error)}`);
+    return undefined;
+  }
+}
+
+function manaIceServersStamp(): number {
+  const file = process.env.MANABOT_ICE_SERVERS_FILE;
+  if (!file) return 0;
+  try {
+    return statSync(file).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+function manaWebRtcMode(): "udp" | "proxy" {
+  const file = process.env.MANABOT_WEBRTC_MODE_FILE;
+  if (!file) return "udp";
+  try {
+    const text = readFileSync(file, "utf8").trim();
+    const parsed = text.startsWith("{") ? manaModeFileSchema.safeParse(JSON.parse(text)) : null;
+    const mode = parsed ? (parsed.success ? parsed.data.mode : "udp") : text;
+    return mode === "proxy" ? "proxy" : "udp";
+  } catch {
+    return "udp";
   }
 }

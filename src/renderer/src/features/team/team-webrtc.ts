@@ -32,6 +32,7 @@ export interface BridgeCommand {
     | "renew-host-signal"
     | "move-signal"
     | "set-private-network"
+    | "set-ice-override"
     | "open-egress"
     | "close-egress"
     | "send-egress"
@@ -42,6 +43,8 @@ export interface BridgeCommand {
   token?: string;
   peer?: "host" | "client";
   iceTransportPolicy?: "all" | "relay";
+  iceServersOverride?: RTCIceServer[];
+  iceServers?: RTCIceServer[];
   privateNetwork?: boolean;
   waitForHost?: boolean;
   channel?: "rpc" | "events" | "files" | "desktop";
@@ -92,6 +95,8 @@ interface PeerState {
   connectionId: string | null;
   peerConnection: RTCPeerConnection | null;
   iceServers: RTCIceServer[];
+  // ManaBot: ICE servers that replace the signal server's list (null: use the signal server's).
+  iceOverride: RTCIceServer[] | null;
   iceTransportPolicy: "all" | "relay";
   privateNetwork: boolean;
   waitForHost: boolean;
@@ -198,6 +203,7 @@ async function handleCommand(command: BridgeCommand): Promise<void> {
         connectionId: null,
         peerConnection: null,
         iceServers: [],
+        iceOverride: command.iceServersOverride?.length ? command.iceServersOverride : null,
         iceTransportPolicy: command.iceTransportPolicy,
         privateNetwork: command.peer === "host" && command.privateNetwork === true,
         waitForHost: command.peer === "client" && command.waitForHost === true,
@@ -295,6 +301,9 @@ async function handleCommand(command: BridgeCommand): Promise<void> {
     } else if (command.type === "set-private-network") {
       const host = peers.get(command.peerId);
       if (host) setPrivateNetwork(host, command.privateNetwork === true);
+    } else if (command.type === "set-ice-override") {
+      const host = peers.get(command.peerId);
+      if (host && command.iceServers?.length) applyIceOverride(host, command.iceServers);
     } else if (command.type === "close") {
       for (const peerId of [...preparedSignals.keys()]) dropPreparedSignal(peerId);
       for (const peerId of [...peers.keys()]) disconnect(peerId);
@@ -535,7 +544,7 @@ async function handleSignal(state: PeerState, message: SignalServerMessage): Pro
     state.resumeToken = message.resumeToken;
     state.resumeFrom = null;
     state.connectionId = message.connectionId ?? state.connectionId;
-    state.iceServers = message.iceServers;
+    state.iceServers = state.iceOverride ?? message.iceServers;
     for (const client of state.clients.values()) {
       client.iceServers = state.iceServers;
       client.peerConnection?.setConfiguration({
@@ -999,6 +1008,22 @@ function iceUfrag(sdp: string): string | undefined {
 
 function usableIceServers(state: PeerState): RTCIceServer[] {
   return state.privateNetwork ? [] : state.iceServers;
+}
+
+// ManaBot: swap in new override ICE servers (e.g. renewed TURN credentials) without dropping connections.
+function applyIceOverride(host: PeerState, iceServers: RTCIceServer[]): void {
+  host.iceOverride = iceServers;
+  host.iceServers = iceServers;
+  for (const peer of [host, ...host.clients.values()]) {
+    peer.iceOverride = iceServers;
+    peer.iceServers = iceServers;
+    peer.peerConnection?.setConfiguration({
+      iceServers: usableIceServers(peer),
+      bundlePolicy: "max-bundle",
+      iceTransportPolicy: peer.iceTransportPolicy,
+    });
+  }
+  post({ type: "ice-servers", peerId: host.id, iceServers: usableIceServers(host) });
 }
 
 function setPrivateNetwork(host: PeerState, privateNetwork: boolean): void {

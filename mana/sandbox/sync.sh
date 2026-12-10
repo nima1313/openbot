@@ -61,7 +61,28 @@ fi
 git rm -r -q --ignore-unmatch .github/workflows >/dev/null 2>&1 && git diff --cached --quiet || \
   git -c user.name="ManaBot sync" -c user.email="manabot@users.noreply.github.com" commit -q -m "Keep upstream CI workflows out of the manabot branch"
 head=$(git rev-parse HEAD)
-if [ "$cur_source" = fork ] && [ "$cur_version" = "$latest" ] && [ "$cur_commit" = "$head" ] && [ "${1:-}" != "--force" ]; then
+# ManaBot runs on the trace server once /workspace/manabot/MOVED exists: then this sync never installs or restarts
+# anything in the sandbox. It builds the overlay for the server and leaves a tarball for mana/server/deploy-overlay.sh.
+SERVER_APP="$MANABOT/config/server-app.json"
+server_mode=0
+if [ -e "$MANABOT/MOVED" ]; then
+  server_mode=1
+  read -r srv_version srv_deployed srv_ready srv_tarball <<<"$(python3 - "$SERVER_APP" <<'PY'
+import json, sys
+try: c = json.load(open(sys.argv[1]))
+except Exception: c = {}
+print(c.get("version") or "-", c.get("deployedCommit") or "-", c.get("readyCommit") or "-", c.get("readyTarball") or "-")
+PY
+)"
+  if [ "${1:-}" != "--force" ] && { { [ "$srv_version" = "$latest" ] && [ "$srv_deployed" = "$head" ]; } || \
+       { [ "$srv_ready" = "$head" ] && [ -f "$srv_tarball" ]; }; }; then
+    echo "[sync] server build for v$latest at ${head:0:7} is already deployed or ready"
+    python3 "$MANABOT/bin/push-fork.py" "$SRC" "$BRANCH" || true
+    record result=up-to-date latestUpstream="$latest" commit="$head"
+    exit 0
+  fi
+fi
+if [ "$server_mode" = 0 ] && [ "$cur_source" = fork ] && [ "$cur_version" = "$latest" ] && [ "$cur_commit" = "$head" ] && [ "${1:-}" != "--force" ]; then
   echo "[sync] already running v$latest at ${head:0:7}"
   python3 "$MANABOT/bin/push-fork.py" "$SRC" "$BRANCH" || true
   record result=up-to-date latestUpstream="$latest" commit="$head"
@@ -84,10 +105,36 @@ subprocess.run(["python3", "/workspace/manabot/bin/prepare-app.py", path, f"/tmp
 PY
 fi
 overlay="$MANABOT/overlay/$latest-${head:0:12}"
+[ "$server_mode" = 1 ] && overlay="$WORK/server-overlay/$latest-${head:0:12}"
 if ! bash "$MANABOT/bin/build-overlay.sh" "$SRC" "$latest" "$overlay"; then
   record result=build-failed latestUpstream="$latest" commit="$head" message="The fork did not build; see the sync log"
   python3 "$MANABOT/bin/notify.py" "ManaBot build failed" "Building the fork at v$latest failed. ManaBot keeps running v$cur_version."
   exit 1
+fi
+if [ "$server_mode" = 1 ]; then
+  for marker in MANABOT_ICE_SERVERS_FILE MANABOT_WEBRTC_MODE_FILE set-ice-override; do
+    if ! grep -aq "$marker" "$overlay/app.asar"; then
+      record result=build-failed latestUpstream="$latest" commit="$head" message="The build lacks the server WebRTC patch ($marker); not offered to the server"
+      python3 "$MANABOT/bin/notify.py" "ManaBot build is missing its connection fix" "The v$latest build at ${head:0:7} lacks the trace-server WebRTC patch, so it was not prepared for the server. ManaBot keeps running as it is."
+      exit 1
+    fi
+  done
+  echo "$latest" > "$overlay/VERSION"
+  tarball="$WORK/server-overlay/manabot-overlay-$latest-${head:0:12}.tgz"
+  tar -czf "$tarball" -C "$overlay" app.asar app.asar.unpacked VERSION && rm -rf "$overlay"
+  python3 - "$SERVER_APP" "$head" "$tarball" "$latest" <<'PY'
+import json, sys, time
+path, commit, tarball, version = sys.argv[1:5]
+try: c = json.load(open(path))
+except Exception: c = {}
+c.update({"readyCommit": commit, "readyTarball": tarball, "readyVersion": version, "readyAt": int(time.time() * 1000)})
+json.dump(c, open(path, "w"), indent=2)
+PY
+  python3 "$MANABOT/bin/push-fork.py" "$SRC" "$BRANCH" || true
+  record result=server-update-ready latestUpstream="$latest" commit="$head" message="Build ready for the trace server: $tarball (deploy with /opt/manabot-host/deploy-overlay.sh)"
+  python3 "$MANABOT/bin/notify.py" "ManaBot update ready for the trace server" "v$latest at ${head:0:7} is built. Ask Mana to deploy it; nothing changed on the server yet."
+  echo "[sync] server build ready: $tarball"
+  exit 0
 fi
 
 cp "$MANABOT/config/app.json" "$MANABOT/config/app.previous.json"

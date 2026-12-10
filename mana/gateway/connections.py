@@ -85,7 +85,7 @@ async def forward(request, authorized):
             headers[h] = request.headers[h]
     body = await request.read()
     started = time.time()
-    async with ClientSession(timeout=ClientTimeout(total=600)) as s:
+    async with ClientSession(timeout=ClientTimeout(total=600), trust_env=True) as s:
         async with s.request(method, target, headers=headers, data=body or None, allow_redirects=False) as r:
             out = web.StreamResponse(status=r.status)
             for k, v in r.headers.items():

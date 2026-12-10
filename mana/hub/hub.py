@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""ManaBot hub: one server that serves several Mana accounts.
+
+Each Mana account runs mana/helper/mana_helper.py inside its own sandbox. The helper connects
+out to this hub (it is never called from outside) and:
+  - pushes that account's Mana passes (model router + saved-key connections, up to 30 days each),
+  - pushes a metadata snapshot of its Mana Studio sessions,
+  - long-polls this hub for orders (shell, Mana data, Studio API) and posts their results.
+
+The hub runs one ManaBot model gateway (mana/gateway/gateway.py) per account, with shims that
+read that account's passes, so an OpenBot agent per account talks to http://127.0.0.1:<port>/v1.
+
+State lives in HUB_HOME (default /opt/manahub): hub.db (SQLite), admin-key, accounts/<id>/.
+Helper API (Bearer <account token>):   /api/helper/...
+Admin API  (Bearer <admin key>, local): /api/admin/...   (see mana/hub/manahub for the CLI)
+"""
+import asyncio, hashlib, json, os, secrets, signal, sqlite3, subprocess, sys, time
+from pathlib import Path
+
+from aiohttp import web
+
+HOME = Path(os.environ.get("HUB_HOME", "/opt/manahub"))
+CODE = Path(__file__).resolve().parent
+GATEWAY = Path(os.environ.get("HUB_GATEWAY", CODE.parent / "gateway" / "gateway.py"))
+PORT = int(os.environ.get("HUB_PORT", "8790"))
+HOST = os.environ.get("HUB_HOST", "127.0.0.1")
+GW_BASE_PORT = int(os.environ.get("HUB_GATEWAY_BASE_PORT", "8800"))
+PYTHON = os.environ.get("HUB_PYTHON", sys.executable)
+ORDER_TTL = 24 * 3600
+PASS_ORIGIN = os.environ.get("HUB_PASS_ORIGIN", "https://server-prod.mana.space/")  # passes may only point here
+HOME.mkdir(parents=True, exist_ok=True)
+(HOME / "accounts").mkdir(exist_ok=True)
+
+ADMIN_FILE = HOME / "admin-key"
+if not ADMIN_FILE.exists():
+    ADMIN_FILE.write_text(secrets.token_urlsafe(32))
+    ADMIN_FILE.chmod(0o600)
+ADMIN_KEY = ADMIN_FILE.read_text().strip()
+
+
+def now():
+    return int(time.time())
+
+
+def h(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def db():
+    c = sqlite3.connect(HOME / "hub.db", timeout=30)
+    c.row_factory = sqlite3.Row
+    c.execute("PRAGMA journal_mode=WAL")
+    return c
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, name TEXT, token_hash TEXT, gw_port INTEGER,
+  uid TEXT, created INTEGER, last_seen INTEGER, helper_version TEXT, info TEXT DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS passes (account TEXT, name TEXT, url TEXT, key TEXT, expires_at INTEGER, updated INTEGER,
+  PRIMARY KEY (account, name));
+CREATE TABLE IF NOT EXISTS sessions (account TEXT, sid TEXT, data TEXT, updated INTEGER, PRIMARY KEY (account, sid));
+CREATE TABLE IF NOT EXISTS work (account TEXT PRIMARY KEY, data TEXT, updated INTEGER);
+CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT, kind TEXT, args TEXT,
+  status TEXT, result TEXT, requested_by TEXT, created INTEGER, taken INTEGER, done INTEGER);
+CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, account TEXT, actor TEXT,
+  action TEXT, detail TEXT);
+"""
+with db() as c:
+    c.executescript(SCHEMA)
+
+
+def audit(c, account, actor, action, detail=""):
+    c.execute("INSERT INTO audit (at, account, actor, action, detail) VALUES (?,?,?,?,?)",
+              (now(), account, actor, action, detail[:2000]))
+
+
+# ---------------------------------------------------------------- per-account gateways
+
+GATEWAYS = {}  # account id -> Popen
+
+
+def account_dir(acct):
+    d = HOME / "accounts" / acct
+    (d / "gateway-state").mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def write_passes(c, acct):
+    """The per-account gateway reads its passes from this file (see shim/)."""
+    rows = c.execute("SELECT name, url, key, expires_at FROM passes WHERE account=?", (acct,)).fetchall()
+    data = {r["name"]: {"url": r["url"], "key": r["key"], "expires_at": r["expires_at"]} for r in rows}
+    f = account_dir(acct) / "passes.json"
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.chmod(0o600)
+    tmp.replace(f)
+
+
+def port_alive(port):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=2) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+
+def start_gateway(acct, port, uid=""):
+    p = GATEWAYS.get(acct)
+    if p and p.poll() is None:
+        return
+    if port_alive(port):          # still running from before a hub restart: keep it (it re-reads passes.json)
+        return
+    d = account_dir(acct)
+    (d / "gateway-state" / "port").write_text(str(port))
+    env = {**os.environ, "MANABOT_HOME": str(d), "MANABOT_GATEWAY_PORT": str(port), "MANABOT_OWNER_UID": "",
+           "HUB_PASSES": str(d / "passes.json"),
+           "PYTHONPATH": os.pathsep.join([str(CODE / "shim"), str(GATEWAY.parent)])}
+    log = open(d / "gateway.log", "ab")
+    GATEWAYS[acct] = subprocess.Popen([PYTHON, str(GATEWAY)], env=env, stdout=log, stderr=log,
+                                      start_new_session=True)
+
+
+async def gateway_watch(app):
+    async def loop():
+        while True:
+            with db() as c:
+                for r in c.execute("SELECT id, gw_port, uid FROM accounts").fetchall():
+                    await asyncio.to_thread(start_gateway, r["id"], r["gw_port"], r["uid"] or "")
+            await asyncio.sleep(10)
+    task = asyncio.create_task(loop())
+    yield
+    task.cancel()
+    for p in GATEWAYS.values():
+        if p.poll() is None:
+            p.send_signal(signal.SIGTERM)
+
+
+# ---------------------------------------------------------------- auth
+
+def bearer(request):
+    a = request.headers.get("Authorization", "")
+    return a[7:].strip() if a.startswith("Bearer ") else ""
+
+
+def helper_account(request):
+    tok = bearer(request)
+    if not tok:
+        raise web.HTTPUnauthorized(text="no token")
+    with db() as c:
+        r = c.execute("SELECT id FROM accounts WHERE token_hash=?", (h(tok),)).fetchone()
+        if not r:
+            raise web.HTTPUnauthorized(text="unknown token")
+        c.execute("UPDATE accounts SET last_seen=?, helper_version=COALESCE(?, helper_version) WHERE id=?",
+                  (now(), request.headers.get("X-Helper-Version"), r["id"]))
+        return r["id"]
+
+
+def admin(request):
+    if not secrets.compare_digest(bearer(request), ADMIN_KEY):
+        raise web.HTTPUnauthorized(text="admin key required")
+    return request.headers.get("X-Actor", "admin")
+
+
+# ---------------------------------------------------------------- helper API
+
+ROUTER_PROVIDERS = [p for p in os.environ.get("HUB_ROUTER_PROVIDERS", "anthropic,openai").split(",") if p]
+
+
+def wanted_passes():
+    """Mint bodies the helper should keep fresh: model router providers + the gateway's saved-key connections."""
+    out = {f"router:{p}": {"name": p, "router": {"provider": p}} for p in ROUTER_PROVIDERS}
+    try:
+        sys.path[:0] = [str(CODE / "shim"), str(GATEWAY.parent)]
+        import connections
+        for service, spec in connections.SERVICES.items():
+            for method in connections.METHODS:
+                name = f"manabot-{service}-{method.lower()}"
+                out[name] = {"name": name, "url": spec["url"], "method": method, "allow_subpaths": True,
+                             "headers": {**connections.PASS, **spec["headers"]}}
+    except Exception as exc:  # the gateway's connections are optional
+        print("connections templates unavailable:", exc, file=sys.stderr)
+    return out
+
+
+WANTED = wanted_passes()
+
+
+async def helper_hello(request):
+    acct = helper_account(request)
+    body = await request.json()
+    with db() as c:
+        c.execute("UPDATE accounts SET uid=?, info=? WHERE id=?",
+                  (body.get("uid", ""), json.dumps(body.get("info") or {}), acct))
+        audit(c, acct, "helper", "hello", json.dumps(body.get("info") or {}))
+        need = {r["name"]: r["expires_at"] for r in c.execute(
+            "SELECT name, expires_at FROM passes WHERE account=?", (acct,))}
+    return web.json_response({"account": acct, "passes": need, "wanted": WANTED, "server_time": now()})
+
+
+async def helper_passes(request):
+    acct = helper_account(request)
+    body = await request.json()
+    with db() as c:
+        for name, p in (body.get("passes") or {}).items():
+            if not str(p.get("url", "")).startswith(PASS_ORIGIN):
+                raise web.HTTPBadRequest(text=f"pass {name} must point to {PASS_ORIGIN}")
+            c.execute("INSERT OR REPLACE INTO passes (account, name, url, key, expires_at, updated) VALUES (?,?,?,?,?,?)",
+                      (acct, name, p["url"], p["key"], int(p["expires_at"]), now()))
+        write_passes(c, acct)
+        audit(c, acct, "helper", "passes", ", ".join(sorted(body.get("passes") or {})))
+    return web.json_response({"ok": True})
+
+
+async def helper_sync(request):
+    """Studio snapshot: {sessions: {sid: meta}, removed: [sid], work: {...} | null}. Changes only."""
+    acct = helper_account(request)
+    body = await request.json()
+    with db() as c:
+        for sid, meta in (body.get("sessions") or {}).items():
+            c.execute("INSERT OR REPLACE INTO sessions (account, sid, data, updated) VALUES (?,?,?,?)",
+                      (acct, sid, json.dumps(meta, ensure_ascii=False), now()))
+        for sid in body.get("removed") or []:
+            c.execute("DELETE FROM sessions WHERE account=? AND sid=?", (acct, sid))
+        if body.get("full"):
+            keep = set(body.get("all_ids") or [])
+            for r in c.execute("SELECT sid FROM sessions WHERE account=?", (acct,)).fetchall():
+                if r["sid"] not in keep:
+                    c.execute("DELETE FROM sessions WHERE account=? AND sid=?", (acct, r["sid"]))
+        if body.get("work") is not None:
+            c.execute("INSERT OR REPLACE INTO work (account, data, updated) VALUES (?,?,?)",
+                      (acct, json.dumps(body["work"], ensure_ascii=False), now()))
+    return web.json_response({"ok": True})
+
+
+ORDER_EVENTS = {}  # account -> asyncio.Event
+
+
+def order_event(acct):
+    return ORDER_EVENTS.setdefault(acct, asyncio.Event())
+
+
+async def helper_orders(request):
+    """Long-poll: returns queued orders (marks them taken), waiting up to ?wait= seconds (max 50)."""
+    acct = helper_account(request)
+    wait = min(float(request.query.get("wait", "25")), 50)
+    deadline = time.time() + wait
+    while True:
+        with db() as c:
+            c.execute("UPDATE orders SET status='expired' WHERE status='queued' AND created < ?", (now() - ORDER_TTL,))
+            rows = c.execute("SELECT id, kind, args FROM orders WHERE account=? AND status='queued' ORDER BY id LIMIT 10",
+                             (acct,)).fetchall()
+            for r in rows:
+                c.execute("UPDATE orders SET status='taken', taken=? WHERE id=?", (now(), r["id"]))
+        if rows:
+            return web.json_response({"orders": [{"id": r["id"], "kind": r["kind"], "args": json.loads(r["args"])}
+                                                 for r in rows]})
+        left = deadline - time.time()
+        if left <= 0:
+            return web.json_response({"orders": []})
+        ev = order_event(acct)
+        ev.clear()
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=left)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def helper_result(request):
+    acct = helper_account(request)
+    oid = int(request.match_info["id"])
+    body = await request.json()
+    with db() as c:
+        c.execute("UPDATE orders SET status=?, result=?, done=? WHERE id=? AND account=?",
+                  ("done" if body.get("ok") else "failed", json.dumps(body, ensure_ascii=False), now(), oid, acct))
+    ev = ORDER_EVENTS.get(f"result:{oid}")
+    if ev:
+        ev.set()
+    return web.json_response({"ok": True})
+
+
+# ---------------------------------------------------------------- admin API
+
+async def admin_accounts(request):
+    admin(request)
+    out = []
+    with db() as c:
+        for r in c.execute("SELECT * FROM accounts ORDER BY created").fetchall():
+            passes = {p["name"]: p["expires_at"] for p in c.execute(
+                "SELECT name, expires_at FROM passes WHERE account=?", (r["id"],))}
+            n = c.execute("SELECT COUNT(*) FROM sessions WHERE account=?", (r["id"],)).fetchone()[0]
+            gw = GATEWAYS.get(r["id"])
+            running = bool(gw and gw.poll() is None) or port_alive(r["gw_port"])
+            out.append({"id": r["id"], "name": r["name"], "uid": r["uid"], "last_seen": r["last_seen"],
+                        "helper_version": r["helper_version"], "gateway": f"http://127.0.0.1:{r['gw_port']}/v1",
+                        "gateway_running": running,
+                        "gateway_key_file": str(account_dir(r["id"]) / "gateway-state" / "key"),
+                        "passes": passes, "sessions": n, "info": json.loads(r["info"] or "{}")})
+    return web.json_response({"accounts": out, "server_time": now()})
+
+
+async def admin_add_account(request):
+    actor = admin(request)
+    body = await request.json()
+    acct = body["id"].strip().lower()
+    if not acct.replace("-", "").isalnum():
+        raise web.HTTPBadRequest(text="id: letters, digits and - only")
+    token = secrets.token_urlsafe(32)
+    with db() as c:
+        if c.execute("SELECT 1 FROM accounts WHERE id=?", (acct,)).fetchone():
+            if not body.get("rotate"):
+                raise web.HTTPConflict(text="account exists; pass rotate to issue a new token")
+            c.execute("UPDATE accounts SET token_hash=? WHERE id=?", (h(token), acct))
+        else:
+            used = {r[0] for r in c.execute("SELECT gw_port FROM accounts")}
+            port = next(p for p in range(GW_BASE_PORT, GW_BASE_PORT + 500) if p not in used)
+            c.execute("INSERT INTO accounts (id, name, token_hash, gw_port, created) VALUES (?,?,?,?,?)",
+                      (acct, body.get("name") or acct, h(token), port, now()))
+        audit(c, acct, actor, "account-token", "rotate" if body.get("rotate") else "create")
+    account_dir(acct)
+    return web.json_response({"id": acct, "token": token})
+
+
+async def admin_remove_account(request):
+    actor = admin(request)
+    acct = request.match_info["acct"]
+    p = GATEWAYS.pop(acct, None)
+    if p and p.poll() is None:
+        p.terminate()
+    with db() as c:
+        for t in ("accounts", "passes", "sessions", "work"):
+            c.execute(f"DELETE FROM {t} WHERE {'id' if t == 'accounts' else 'account'}=?", (acct,))
+        c.execute("UPDATE orders SET status='cancelled' WHERE account=? AND status='queued'", (acct,))
+        audit(c, acct, actor, "account-removed")
+    return web.json_response({"ok": True})
+
+
+async def admin_sessions(request):
+    admin(request)
+    acct = request.match_info.get("acct")
+    with db() as c:
+        q = "SELECT account, sid, data, updated FROM sessions" + (" WHERE account=?" if acct else "")
+        rows = c.execute(q, (acct,) if acct else ()).fetchall()
+        work = {r["account"]: {"updated": r["updated"], **json.loads(r["data"])}
+                for r in c.execute("SELECT * FROM work" + (" WHERE account=?" if acct else ""), (acct,) if acct else ())}
+    return web.json_response({"sessions": [{"account": r["account"], "sid": r["sid"], "updated": r["updated"],
+                                            **json.loads(r["data"])} for r in rows], "work": work})
+
+
+async def admin_order(request):
+    actor = admin(request)
+    body = await request.json()
+    acct, kind = body["account"], body["kind"]
+    with db() as c:
+        if not c.execute("SELECT 1 FROM accounts WHERE id=?", (acct,)).fetchone():
+            raise web.HTTPNotFound(text="unknown account")
+        cur = c.execute("INSERT INTO orders (account, kind, args, status, requested_by, created) VALUES (?,?,?,?,?,?)",
+                        (acct, kind, json.dumps(body.get("args") or {}, ensure_ascii=False), "queued", actor, now()))
+        oid = cur.lastrowid
+        audit(c, acct, actor, "order:" + kind, json.dumps(body.get("args") or {}, ensure_ascii=False))
+    order_event(acct).set()
+    wait = float(body.get("wait") or 0)
+    if wait > 0:
+        ev = ORDER_EVENTS.setdefault(f"result:{oid}", asyncio.Event())
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=min(wait, 900))
+        except asyncio.TimeoutError:
+            pass
+        ORDER_EVENTS.pop(f"result:{oid}", None)
+    return await order_view(oid)
+
+
+async def order_view(oid):
+    with db() as c:
+        r = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+    if not r:
+        raise web.HTTPNotFound(text="unknown order")
+    return web.json_response({"id": r["id"], "account": r["account"], "kind": r["kind"], "status": r["status"],
+                              "args": json.loads(r["args"]), "result": json.loads(r["result"]) if r["result"] else None,
+                              "created": r["created"], "done": r["done"]})
+
+
+async def admin_order_get(request):
+    admin(request)
+    return await order_view(int(request.match_info["id"]))
+
+
+async def admin_audit(request):
+    admin(request)
+    n = min(int(request.query.get("n", "50")), 1000)
+    with db() as c:
+        rows = c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (n,)).fetchall()
+    return web.json_response({"audit": [dict(r) for r in rows]})
+
+
+async def health(request):
+    return web.json_response({"ok": True, "time": now()})
+
+
+def main():
+    app = web.Application(client_max_size=32 * 1024 * 1024)
+    app.cleanup_ctx.append(gateway_watch)
+    r = app.router
+    r.add_get("/healthz", health)
+    r.add_post("/api/helper/hello", helper_hello)
+    r.add_post("/api/helper/passes", helper_passes)
+    r.add_post("/api/helper/sync", helper_sync)
+    r.add_get("/api/helper/orders", helper_orders)
+    r.add_post("/api/helper/orders/{id}/result", helper_result)
+    r.add_get("/api/admin/accounts", admin_accounts)
+    r.add_post("/api/admin/accounts", admin_add_account)
+    r.add_delete("/api/admin/accounts/{acct}", admin_remove_account)
+    r.add_get("/api/admin/sessions", admin_sessions)
+    r.add_get("/api/admin/sessions/{acct}", admin_sessions)
+    r.add_post("/api/admin/orders", admin_order)
+    r.add_get("/api/admin/orders/{id}", admin_order_get)
+    r.add_get("/api/admin/audit", admin_audit)
+    web.run_app(app, host=HOST, port=PORT, access_log=None, print=None)
+
+
+if __name__ == "__main__":
+    main()

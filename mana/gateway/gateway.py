@@ -574,7 +574,7 @@ async def flusher(app):
             except Exception as exc:
                 print("flush failed", exc, file=sys.stderr)
     task = asyncio.create_task(loop())
-    app["session"] = ClientSession(timeout=ClientTimeout(total=None, sock_read=900))
+    app["session"] = ClientSession(timeout=ClientTimeout(total=None, sock_read=900), trust_env=True)
     yield
     task.cancel()
     await app["session"].close()

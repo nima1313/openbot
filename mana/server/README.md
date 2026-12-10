@@ -23,6 +23,9 @@ packets, so OpenBot's own TURN relay does not work there. The fork's `MANABOT_*`
   6 h) through the Mana router pass `router:cloudflare` from the ManaBot hub, and switches `udp`/`proxy` mode:
   two failed UDP probes -> proxy; 30 passing -> udp. Pin in `webrtc.conf` (`MODE=auto|udp|proxy`).
   Status `webrtc-keeper.json`; log `journalctl -u manabot-webrtc-keeper`.
+- `port-guard.nft` + `manabot-port-guard.service` (at boot): firewall rule so that only ManaBot's user (uid 1500: the
+  container and its build container) and root may connect to the gateway on 127.0.0.1:50455; every other program on
+  the server (trace-agent, other users) gets refused. Off: `systemctl disable --now manabot-port-guard`.
 - `overlay/<stamp>/` builds, `overlay/current` and `overlay/previous` symlinks; `seccomp.json` (= docker/seccomp.json).
 
 ## Changing ManaBot (automatic)

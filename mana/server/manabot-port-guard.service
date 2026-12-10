@@ -1,0 +1,13 @@
+[Unit]
+Description=ManaBot gateway guard (only uid 1500 and root may reach 127.0.0.1:50455)
+Before=docker.service
+After=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /opt/manabot-host/port-guard.nft
+ExecStop=/usr/sbin/nft delete table inet manabot_guard
+
+[Install]
+WantedBy=multi-user.target

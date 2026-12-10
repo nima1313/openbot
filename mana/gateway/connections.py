@@ -1,4 +1,4 @@
-import asyncio, json, os, sys, time
+import asyncio, json, os, posixpath, re, sys, time
 
 from aiohttp import web, ClientSession, ClientTimeout
 
@@ -64,6 +64,29 @@ async def index(request):
     })
 
 
+def github_refused(method, tail, body):
+    """Nima's rule: agents may do anything on GitHub except delete a repository or delete commits (deleting a branch or
+    tag, or force-moving one, which drops commits). Returns the reason, or None when the call may pass."""
+    t = posixpath.normpath("/" + re.sub(r"/+", "/", tail)).strip("/").lower()  # "a/b/.." is sent as "a" too
+    if method == "DELETE" and re.fullmatch(r"repos/[^/]+/[^/]+", t):
+        return "deleting a repository"
+    if method == "DELETE" and re.match(r"repos/[^/]+/[^/]+/git/refs(/|$)", t):
+        return "deleting a branch or tag (its commits would be lost)"
+    if method in ("PATCH", "POST", "PUT") and re.match(r"repos/[^/]+/[^/]+/git/refs/", t):
+        try:
+            force = json.loads(body or b"{}").get("force")
+        except Exception:
+            return "an unreadable branch update (force-updates are not allowed)"
+        if force not in (None, False):
+            return "force-updating a branch or tag (it rewrites history and drops commits)"
+    if t == "graphql":
+        if re.search(rb"\b(deleteRef|deleteRepository|deleteBranch)\b", body or b""):
+            return "deleting a branch, tag or repository through GraphQL"
+        if re.search(rb"\bupdateRefs?\b", body or b"") and re.search(rb"\bforce\b", body or b""):
+            return "force-updating a branch through GraphQL"
+    return None
+
+
 async def forward(request, authorized):
     if not authorized(request):
         return web.json_response({"error": "not authorized"}, status=401)
@@ -84,6 +107,13 @@ async def forward(request, authorized):
         if h in request.headers:
             headers[h] = request.headers[h]
     body = await request.read()
+    if service == "github":
+        reason = github_refused(method, tail, body)
+        if reason:
+            _log.append({"at": int(time.time() * 1000), "service": service, "method": method, "path": "/" + tail,
+                         "status": 403, "refused": reason})
+            return web.json_response({"error": f"Not allowed through ManaBot: {reason}. Nima does not allow agents to "
+                                               "delete repositories or commits."}, status=403)
     started = time.time()
     async with ClientSession(timeout=ClientTimeout(total=600), trust_env=True) as s:
         async with s.request(method, target, headers=headers, data=body or None, allow_redirects=False) as r:

@@ -29,6 +29,11 @@ packets, so OpenBot's own TURN relay does not work there. The fork's `MANABOT_*`
 - Laptop relay login (Studio's relay on 127.0.0.1:50470): host user `relay` (no shell), whose only key
   (`/home/relay/.ssh/authorized_keys`: `restrict,port-forwarding,permitopen="127.0.0.1:50470"`) is Nima's laptop key
   `~/.ssh/manabot_relay_ed25519`. The laptop runs `ssh -N -L 127.0.0.1:50470:127.0.0.1:50470 -p 2222 relay@94.184.47.53`.
+- `manabot-git.py` + `manabot-git.service` (user `manabot-git`, 127.0.0.1:50480): git gateway. Agents' git config
+  rewrites `https://github.com/` (and `git@github.com:`) to it, so plain `git clone/pull/push` works as nima1313 without
+  the token reaching the container (token: `/etc/manabot-git/token`, classic PAT with `repo` + `workflow`). Bare mirrors in
+  `/var/lib/manabot-git/repos`; a push is checked by the pre-receive hook (no deleting branches or tags, no moving tags,
+  no force pushes) and then pushed to GitHub without force. Log: `journalctl -u manabot-git`.
 - `overlay/<stamp>/` builds, `overlay/current` and `overlay/previous` symlinks; `seccomp.json` (= docker/seccomp.json).
 
 ## Changing ManaBot (automatic)

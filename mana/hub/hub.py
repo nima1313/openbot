@@ -117,6 +117,7 @@ def start_gateway(acct, port, uid=""):
     d = account_dir(acct)
     (d / "gateway-state" / "port").write_text(str(port))
     env = {**os.environ, "MANABOT_HOME": str(d), "MANABOT_GATEWAY_PORT": str(port), "MANABOT_OWNER_UID": "",
+           "MANABOT_LOCAL_ACCOUNT": acct,
            "HUB_PASSES": str(d / "passes.json"),
            "MANABOT_FRESH_CONNECTIONS": os.environ.get("MANABOT_FRESH_CONNECTIONS", "1" if os.environ.get("HUB_MANA_RELAY") else "0"),
            "PYTHONPATH": os.pathsep.join([str(CODE / "shim"), str(GATEWAY.parent)])}
@@ -373,6 +374,20 @@ async def helper_code(request):
                         headers={"x-sha256": hashlib.sha256(f.read_bytes()).hexdigest()})
 
 
+async def admin_passes(request):
+    """Passes per account (url, key, expiry), for a ManaBot gateway that spends these accounts' credits."""
+    actor = admin(request)
+    prefix = request.query.get("prefix", "")
+    out = {}
+    with db() as c:
+        names = {r["id"]: r["name"] for r in c.execute("SELECT id, name FROM accounts")}
+        for r in c.execute("SELECT account, name, url, key, expires_at FROM passes WHERE expires_at > ?", (now(),)):
+            if r["name"].startswith(prefix):
+                out.setdefault(r["account"], {"name": names.get(r["account"]), "passes": {}})["passes"][r["name"]] = {
+                    "url": r["url"], "key": r["key"], "expires_at": r["expires_at"]}
+    return web.json_response({"accounts": out})
+
+
 async def admin_remove_account(request):
     actor = admin(request)
     acct = request.match_info["acct"]
@@ -538,6 +553,7 @@ def main():
     r.add_post("/api/admin/accounts", admin_add_account)
     r.add_delete("/api/admin/accounts/{acct}", admin_remove_account)
     r.add_post("/api/admin/invites", admin_invite)
+    r.add_get("/api/admin/passes", admin_passes)
     r.add_get("/api/admin/sessions", admin_sessions)
     r.add_get("/api/admin/sessions/{acct}", admin_sessions)
     r.add_post("/api/admin/orders", admin_order)

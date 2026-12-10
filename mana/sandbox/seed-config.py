@@ -35,16 +35,26 @@ try:
     assert data.get("version") == 1
 except Exception:
     data = {"version": 1, "providers": []}
-mana = {"id": "mana", "name": "Mana", "baseUrl": base, "models": models, "secret": None, "harness": "pi"}
-others = [p for p in data["providers"] if p.get("id") != "mana"]
-current = next((p for p in data["providers"] if p.get("id") == "mana"), None)
+# "Mana" spreads calls over every connected Mana account (the next one takes over when one runs out of credits);
+# "Mana (<account>)" pins one account, so that account's credits pay. Accounts come from the gateway (hub).
+mana = [{"id": "mana", "name": "Mana", "baseUrl": base, "models": models, "secret": None, "harness": "pi"}]
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/admin/accounts", timeout=5) as response:
+        names = json.load(response).get("names", {})
+except Exception:
+    names = {}
+for acct, name in names.items():
+    mana.append({"id": f"mana-{acct}", "name": f"Mana ({name})", "baseUrl": f"http://127.0.0.1:{port}/a/{acct}/v1",
+                 "models": models, "secret": None, "harness": "pi"})
+others = [p for p in data["providers"] if p.get("id") != "mana" and not str(p.get("id", "")).startswith("mana-")]
+current = [p for p in data["providers"] if p.get("id") == "mana" or str(p.get("id", "")).startswith("mana-")]
 if models and current != mana:
-    data["providers"] = [mana] + others
+    data["providers"] = mana + others
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data) + "\n")
     tmp.chmod(0o600)
     tmp.replace(path)
-    print(f"seeded the Mana endpoint with {len(models)} models")
+    print(f"seeded {len(mana)} Mana endpoints with {len(models)} models")
 
 setup = user_data / "openbot-setup-v2.json"
 if models and not setup.exists():

@@ -14,6 +14,8 @@ from pathlib import Path
 from aiohttp import web, ClientSession, ClientTimeout, TCPConnector
 
 import mana_router
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import accounts
 
 HOME = Path(os.environ.get("MANABOT_HOME", "/workspace/manabot"))
 STATE = HOME / "gateway-state"
@@ -52,13 +54,16 @@ class Stats:
         self.dirty = False
 
     def record(self, model, ok, prompt=0, completion=0, cached=0, error=None):
-        m = self.data["models"].setdefault(model, {"requests": 0, "errors": 0, "prompt": 0, "completion": 0, "cached": 0})
-        m["requests"] += 1
-        m["prompt"] += prompt
-        m["completion"] += completion
-        m["cached"] += cached
-        if not ok:
-            m["errors"] += 1
+        acct = accounts.ACCOUNT.get() or accounts.LOCAL
+        per = self.data.setdefault("accounts", {}).setdefault(acct, {})
+        for m in (self.data["models"].setdefault(model, {"requests": 0, "errors": 0, "prompt": 0, "completion": 0, "cached": 0}),
+                  per.setdefault(model, {"requests": 0, "errors": 0, "prompt": 0, "completion": 0, "cached": 0})):
+            m["requests"] += 1
+            m["prompt"] += prompt
+            m["completion"] += completion
+            m["cached"] += cached
+            if not ok:
+                m["errors"] += 1
             self.data["lastError"] = {"at": int(time.time() * 1000), "model": model, "error": str(error)[:400]}
         self.data["lastRequestAt"] = int(time.time() * 1000)
         self.dirty = True
@@ -147,7 +152,7 @@ async def admin_stats(request):
 # ---------------- OpenAI passthrough ----------------
 
 async def openai_chat(request, body, session):
-    oa = mana_router.provider("openai")
+    oa = accounts.provider("openai")
     payload = dict(body)
     payload.pop("store", None)
     if not payload.get("stream"):
@@ -358,7 +363,7 @@ def openai_message(data):
 
 
 async def anthropic_chat(request, body, model, session):
-    an = mana_router.provider("anthropic")
+    an = accounts.provider("anthropic")
     payload = to_anthropic(body, model)
     stream = bool(body.get("stream"))
     if stream:
@@ -496,7 +501,7 @@ async def messages(request):
     body["model"] = model_id
     if isinstance(body.get("max_tokens"), (int, float)):
         body["max_tokens"] = int(min(body["max_tokens"], model["max_output"]))
-    an = mana_router.provider("anthropic")
+    an = accounts.provider("anthropic")
     headers = {**an.headers, "content-type": "application/json",
                "anthropic-version": request.headers.get("anthropic-version", "2023-06-01")}
     if request.headers.get("anthropic-beta"):
@@ -564,6 +569,38 @@ async def chat(request):
         return error_response(502, f"The Mana model router failed: {exc}", "upstream_error")
 
 
+def spread(handler):
+    """Run a model handler on one Mana account: pinned by /a/<account>/..., else the first account with credits.
+    An out-of-credits or missing-pass answer is retried on the next account before anything reaches the client."""
+    async def run(request):
+        pinned = request.match_info.get("acct")
+        if pinned and pinned not in accounts.known():
+            return error_response(404, f"No Mana account '{pinned}' here. Known: " + ", ".join(accounts.known()))
+        response = None
+        for acct in accounts.candidates(pinned):
+            token = accounts.ACCOUNT.set(acct)
+            try:
+                response = await handler(request)
+            finally:
+                accounts.ACCOUNT.reset(token)
+            if pinned or response.prepared or response.status < 400:
+                break
+            reason = accounts.failover_reason(response.status, getattr(response, "text", None))
+            if not reason:
+                break
+            accounts.rest(acct, reason)
+        if response is not None and not response.prepared:
+            response.headers["X-Mana-Account"] = acct
+        return response
+    return run
+
+
+async def accounts_view(request):
+    if not authorized(request):
+        return error_response(401, "unauthorized", "authentication_error")
+    return web.json_response(accounts.status())
+
+
 async def flusher(app):
     async def loop():
         while True:
@@ -573,13 +610,15 @@ async def flusher(app):
                 thinking.flush()
             except Exception as exc:
                 print("flush failed", exc, file=sys.stderr)
-    task = asyncio.create_task(loop())
     # MANABOT_FRESH_CONNECTIONS=1 (the hub on a filtered network): no keep-alive, since idle connections die silently there.
     fresh = os.environ.get("MANABOT_FRESH_CONNECTIONS") == "1"
     app["session"] = ClientSession(timeout=ClientTimeout(total=None, sock_read=900), trust_env=True,
                                    connector=TCPConnector(force_close=True) if fresh else None)
+    task = asyncio.create_task(loop())
+    sync = asyncio.create_task(accounts.sync_loop(app["session"]))
     yield
     task.cancel()
+    sync.cancel()
     await app["session"].close()
     stats.flush()
     thinking.flush()
@@ -589,10 +628,11 @@ def main():
     port = int(os.environ.get("MANABOT_GATEWAY_PORT") or (STATE / "port").read_text().strip())
     app = web.Application(client_max_size=64 * 1024 * 1024)
     app.cleanup_ctx.append(flusher)
-    for prefix in ("", "/v1"):
+    for prefix in ("", "/v1", "/a/{acct}/v1"):
         app.router.add_get(prefix + "/models", models)
-        app.router.add_post(prefix + "/chat/completions", chat)
-        app.router.add_post(prefix + "/messages", messages)
+        app.router.add_post(prefix + "/chat/completions", spread(chat))
+        app.router.add_post(prefix + "/messages", spread(messages))
+    app.router.add_get("/admin/accounts", accounts_view)
     app.router.add_get("/healthz", health)
     app.router.add_get("/admin/stats", admin_stats)
     sys.path.insert(0, str(Path(__file__).resolve().parent))

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """ManaBot hub helper: runs inside one Mana account's sandbox and connects OUT to the ManaBot hub.
 
-  MANA_HUB_TOKEN=... mana_helper.py enroll --hub https://HUB --account ID  # writes the config (0600)
+  mana_helper.py enroll --hub https://HUB --code mh-...                  # one-time invite code; writes the config (0600)
+  MANA_HUB_TOKEN=... mana_helper.py enroll --hub https://HUB --account ID  # or with a token
   mana_helper.py run                                                    # the loop (supervisord / Studio runs it)
   mana_helper.py status
 
@@ -28,7 +29,7 @@ for p in ("/opt/sandbox_libs", "/workspace"):
         sys.path.append(p)
 import requests
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 HOME = Path(os.environ.get("MANA_HUB_HOME", "/workspace/.mana-hub"))
 CONFIG = HOME / "config.json"
 STATE = HOME / "state.json"
@@ -315,8 +316,19 @@ def passes_loop(hub, stop):
 # ------------------------------------------------------------------ cli
 
 def cmd_enroll(a):
-    token = a.token or os.environ.get("MANA_HUB_TOKEN") or sys.stdin.readline().strip()
-    save(CONFIG, {"hub": a.hub, "account": a.account, "token": token})
+    hub_url = a.hub.rstrip("/")
+    if a.code:
+        r = requests.post(hub_url + "/api/helper/enroll", json={"code": a.code.strip()}, timeout=60,
+                          headers={"User-Agent": "mana_helper/" + VERSION})
+        if r.status_code != 200:
+            sys.exit(f"enroll failed: {r.status_code} {r.text[:200]}")
+        account, token = r.json()["account"], r.json()["token"]
+    else:
+        if not a.account:
+            sys.exit("--account is needed with a token")
+        account = a.account
+        token = a.token or os.environ.get("MANA_HUB_TOKEN") or sys.stdin.readline().strip()
+    save(CONFIG, {"hub": hub_url, "account": account, "token": token})
     hello = Hub(load(CONFIG, {})).post("/api/helper/hello", {"uid": uid(), "info": info()})
     print(json.dumps({"ok": True, "account": hello["account"], "config": str(CONFIG)}))
 
@@ -325,6 +337,13 @@ def cmd_run(a):
     cfg = load(CONFIG, None)
     if not cfg:
         sys.exit(f"not enrolled: {CONFIG} missing")
+    import fcntl
+    lock = open(HOME / "helper.lock", "w")           # one helper per account: a second copy waits here
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another helper is running; waiting until it stops")
+        fcntl.flock(lock, fcntl.LOCK_EX)
     hub, stop = Hub(cfg), threading.Event()
     log("mana_helper", VERSION, "for account", cfg["account"], "->", cfg["hub"])
     threads = [threading.Thread(target=f, args=(Hub(cfg), stop), daemon=True, name=f.__name__)
@@ -350,7 +369,8 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("enroll")
     e.add_argument("--hub", required=True)
-    e.add_argument("--account", required=True)
+    e.add_argument("--code", help="one-time invite code from `manahub invite` (preferred)")
+    e.add_argument("--account", help="with a token only")
     e.add_argument("--token", help="or set MANA_HUB_TOKEN, or pipe it on stdin")
     sub.add_parser("run")
     sub.add_parser("status")

@@ -3,6 +3,7 @@
 
   manahub accounts                                  # accounts, helper last seen, passes, gateway url, sessions
   manahub add ID [--name NAME] [--rotate]           # new account; prints the helper token ONCE
+  manahub invite ID [--name NAME] [--hours 72]      # one-time enrollment code (mana_helper.py enroll --code)
   manahub sessions [ACCOUNT]                        # mirrored Studio sessions (metadata) + work counters
   manahub order ACCOUNT KIND [JSON_ARGS] [--wait S] # run an order in that account (see mana_helper.py)
   manahub sh ACCOUNT 'command' [--timeout S]        # shortcut: shell order, prints stdout/stderr
@@ -69,6 +70,9 @@ def main(argv):
         rotate = "--rotate" in args
         args = [a for a in args if a != "--rotate"]
         out(call("POST", "/api/admin/accounts", {"id": args[0], "name": name, "rotate": rotate}))
+    elif cmd == "invite":
+        out(call("POST", "/api/admin/invites", {"account": args[0], "name": flag(args, "--name"),
+                                                 "hours": float(flag(args, "--hours", "72"))}))
     elif cmd == "sessions":
         out(call("GET", "/api/admin/sessions" + (f"/{args[0]}" if args else "")))
     elif cmd == "order":

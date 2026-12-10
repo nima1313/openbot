@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS sessions (account TEXT, sid TEXT, data TEXT, updated 
 CREATE TABLE IF NOT EXISTS work (account TEXT PRIMARY KEY, data TEXT, updated INTEGER);
 CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT, kind TEXT, args TEXT,
   status TEXT, result TEXT, requested_by TEXT, created INTEGER, taken INTEGER, done INTEGER);
+CREATE TABLE IF NOT EXISTS invites (code_hash TEXT PRIMARY KEY, account TEXT, expires INTEGER, used INTEGER,
+  created_by TEXT);
 CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER, account TEXT, actor TEXT,
   action TEXT, detail TEXT);
 """
@@ -327,6 +329,50 @@ async def admin_add_account(request):
     return web.json_response({"id": acct, "token": token})
 
 
+async def admin_invite(request):
+    """A one-time enrollment code for an account (created if new). Safer to paste into a chat than a token."""
+    actor = admin(request)
+    body = await request.json()
+    acct = body["account"].strip().lower()
+    if not acct.replace("-", "").isalnum():
+        raise web.HTTPBadRequest(text="account: letters, digits and - only")
+    hours = min(float(body.get("hours") or 72), 24 * 14)
+    code = "mh-" + secrets.token_urlsafe(18)
+    with db() as c:
+        if not c.execute("SELECT 1 FROM accounts WHERE id=?", (acct,)).fetchone():
+            used = {r[0] for r in c.execute("SELECT gw_port FROM accounts")}
+            port = next(p for p in range(GW_BASE_PORT, GW_BASE_PORT + 500) if p not in used)
+            c.execute("INSERT INTO accounts (id, name, token_hash, gw_port, created) VALUES (?,?,?,?,?)",
+                      (acct, body.get("name") or acct, None, port, now()))
+        c.execute("INSERT INTO invites VALUES (?,?,?,?,?)", (h(code), acct, now() + int(hours * 3600), None, actor))
+        audit(c, acct, actor, "invite", f"{hours:g}h")
+    account_dir(acct)
+    return web.json_response({"account": acct, "code": code, "expires_in_hours": hours})
+
+
+async def helper_enroll(request):
+    """Trade a one-time invite code for the account's helper token (replaces any earlier token)."""
+    body = await request.json()
+    code = str(body.get("code") or "")
+    token = secrets.token_urlsafe(32)
+    with db() as c:
+        r = c.execute("SELECT account, expires, used FROM invites WHERE code_hash=?", (h(code),)).fetchone()
+        if not r or r["used"] or r["expires"] < now():
+            await asyncio.sleep(2)
+            raise web.HTTPForbidden(text="invite code unknown, used or expired: ask for a new one")
+        c.execute("UPDATE invites SET used=? WHERE code_hash=?", (now(), h(code)))
+        c.execute("UPDATE accounts SET token_hash=? WHERE id=?", (h(token), r["account"]))
+        audit(c, r["account"], "helper", "enroll", "invite used")
+    return web.json_response({"account": r["account"], "token": token})
+
+
+async def helper_code(request):
+    """The current helper script, for new accounts (public: it holds no secrets)."""
+    f = Path(__file__).resolve().parent.parent / "helper" / "mana_helper.py"
+    return web.Response(body=f.read_bytes(), content_type="text/x-python",
+                        headers={"x-sha256": hashlib.sha256(f.read_bytes()).hexdigest()})
+
+
 async def admin_remove_account(request):
     actor = admin(request)
     acct = request.match_info["acct"]
@@ -482,6 +528,8 @@ def main():
     r = app.router
     r.add_get("/healthz", health)
     r.add_post("/api/helper/hello", helper_hello)
+    r.add_post("/api/helper/enroll", helper_enroll)
+    r.add_get("/api/helper/mana_helper.py", helper_code)
     r.add_post("/api/helper/passes", helper_passes)
     r.add_post("/api/helper/sync", helper_sync)
     r.add_get("/api/helper/orders", helper_orders)
@@ -489,6 +537,7 @@ def main():
     r.add_get("/api/admin/accounts", admin_accounts)
     r.add_post("/api/admin/accounts", admin_add_account)
     r.add_delete("/api/admin/accounts/{acct}", admin_remove_account)
+    r.add_post("/api/admin/invites", admin_invite)
     r.add_get("/api/admin/sessions", admin_sessions)
     r.add_get("/api/admin/sessions/{acct}", admin_sessions)
     r.add_post("/api/admin/orders", admin_order)

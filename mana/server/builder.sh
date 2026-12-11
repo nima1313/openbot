@@ -28,7 +28,8 @@ if [ ! -d "$B/src/.git" ]; then
   G remote add upstream "$UPSTREAM"
 fi
 G fetch -q origin "$BRANCH"
-G fetch -q --no-tags upstream "refs/tags/v$TARGET_VERSION:refs/tags/v$TARGET_VERSION"
+# "+": a re-published release moves its tag (OpenBot re-published v0.88.0 on rewritten history, Dec 2026)
+G fetch -q --no-tags upstream "+refs/tags/v$TARGET_VERSION:refs/tags/v$TARGET_VERSION"
 G checkout -q -f -B "$BRANCH" "$FORK_HEAD"
 G clean -fdxq -e node_modules
 merged=no

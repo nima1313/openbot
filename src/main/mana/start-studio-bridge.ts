@@ -1,8 +1,10 @@
 import { existsSync } from "node:fs";
 import { Effect } from "effect";
+import { setManaStudioHandler } from "../../backend/agent/mana-studio-tool";
 import type { AgentService } from "../../backend/agent-service";
 import { createManaHub } from "./mana-hub";
 import { StudioBridge, type StudioBridgeHost } from "./studio-bridge";
+import { StudioTool } from "./studio-tool";
 
 const HUB_KEY_FILE = "/workspace/manabot/gateway-state/hub-admin-key";
 
@@ -56,5 +58,10 @@ export function startManaStudioBridge(service: AgentService): (() => void) | nul
   };
   const bridge = new StudioBridge({ hub: createManaHub({ keyFile: HUB_KEY_FILE }), host });
   bridge.start();
-  return () => bridge.stop();
+  const tool = new StudioTool(bridge);
+  setManaStudioHandler((call) => tool.call(call));
+  return () => {
+    setManaStudioHandler(null);
+    bridge.stop();
+  };
 }

@@ -55,8 +55,9 @@ Kept as small as possible, so that upstream releases merge without conflicts:
 - `src/main/mana-edition.ts` and one call in `src/main/application-services.ts`: at start, download the
   runtime (Pi or OpenCode) of each saved custom endpoint, so a seeded endpoint works with no click.
 - `src/main/mana/` (new files), `surfaceServerUiBlock`/`closeServerUiBlock` in `src/backend/agent/attention-registry.ts`,
-  three small methods in `src/backend/agent-service.ts` and one call in `src/main/application-services.ts`: the Mana
-  Studio bridge below.
+  three small methods in `src/backend/agent-service.ts`, one call in `src/main/application-services.ts`, and the
+  `mana_studio` tool (one definition line in `src/backend/openbot-tools.ts`, one dispatch call in
+  `src/backend/agent/openbot-tool-router.ts`): the Mana Studio bridge below.
 - `src/backend/pi-mcp.ts`: Pi's MCP extension inlines header and env values instead of leaving them in
   `OPENBOT_PI_MCP_VALUE_*` variables, which every command an agent ran inherited (bridge tokens included).
   Drop this change once upstream fixes it.
@@ -75,6 +76,12 @@ model in between:
   Sessions Nima runs himself in Studio are left alone.
 - **Wake-ups**: when an owned session finishes or needs a human, the owner's routine "Mana Studio events" (made on
   first use, paused, never scheduled) runs with the event.
+- **Built-in tool `mana_studio`** (`src/backend/agent/mana-studio-tool.ts`, work in `src/main/mana/studio-tool.ts`):
+  projects, start, send, status, stop, list, link, move. Start picks the account with the most credits (the model
+  gateway's order) and the project with the same name and machine there; messages show under the calling agent's
+  own name; only the starting agent may send, stop or move (OpenBot knows the caller); a 24 h query budget per
+  agent (`home/OpenBot/Shared/studio/budgets.json`). Owners and accounts: `/workspace/manabot/mana-bridge/owners.json`
+  (`session-accounts.json` of the older crew tool is kept in step).
 - `mana/studio/bridge_remote.py` is bundled into the app and uploaded to `/workspace/.manabot-bridge/` in each account.
 - State and switches in `/workspace/manabot/mana-bridge/`: `mode` (`live`; anything else = shadow, only logs),
   `PAUSED`, `state.json`, `bridge.log`. Tests: `src/main/mana/studio-bridge.test.ts`, `scripts/mana-server-cards-e2e.ts`.

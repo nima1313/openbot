@@ -1,0 +1,88 @@
+import { Effect } from "effect";
+import { z } from "zod";
+import { openBotToolFailure, openBotToolResult } from "./routine-tools";
+
+/**
+ * ManaBot: the built-in mana_studio tool. Agents start and steer Mana Studio sessions with it, under their own name;
+ * OpenBot knows the calling agent, so only the agent that started a session can send to it or stop it. The work is
+ * done in src/main/mana/studio-tool.ts, which registers itself with setManaStudioHandler on a ManaBot server.
+ */
+export const MANA_STUDIO_TOOL = "mana_studio";
+
+export const MANA_STUDIO_ACTIONS = ["projects", "start", "send", "status", "stop", "list", "link", "move"] as const;
+export const MANA_ACCOUNT_CHOICES = ["nima", "nima2", "sajad", "richest"] as const;
+
+export const manaStudioToolSchema = z.object({
+  action: z.enum(MANA_STUDIO_ACTIONS),
+  session: z
+    .string()
+    .regex(/^s[a-z0-9]{8,20}$/u)
+    .optional()
+    .describe("Session id, for send, status, stop, link, move."),
+  project: z.string().min(1).max(120).optional().describe("start: project slug or name, from action projects."),
+  title: z.string().min(1).max(120).optional().describe("start: 3-7 words."),
+  text: z.string().min(1).max(30_000).optional().describe("start: the full brief. send: the message."),
+  model: z.string().max(80).optional().describe("start: default anthropic/claude-opus-5-5; nothing stronger."),
+  account: z
+    .enum(MANA_ACCOUNT_CHOICES)
+    .optional()
+    .describe("start, move: Mana account. Default: the one with the most credits."),
+  last: z.number().int().min(1).max(10).optional().describe("status: how many recent messages, default 3."),
+  dryRun: z.boolean().optional().describe("move: only check, do not move."),
+});
+export type ManaStudioArgs = z.infer<typeof manaStudioToolSchema>;
+
+export const MANA_STUDIO_TOOL_DEFINITIONS = [
+  {
+    name: MANA_STUDIO_TOOL,
+    description: [
+      "Start and steer Mana Studio sessions (coding sessions on Nima's machines) under your own name.",
+      "projects lists the projects; start creates a session (project, title, text = full brief) in the Mana account with",
+      "the most credits; send, status, stop act on a session you started; list shows yours; link watches a session you",
+      "did not start (its questions reach Nima as cards in your chat); move continues one of yours in another account",
+      "(dryRun first, only between turns). After start or send, end your turn: OpenBot wakes you through your routine",
+      "'Mana Studio events' when the session finishes or needs Nima. Never poll or sleep. Questions and permission cards",
+      "of your sessions show as cards in your chat for Nima: never answer them yourself.",
+    ].join(" "),
+    shape: manaStudioToolSchema.shape,
+  },
+] as const;
+
+export interface ManaStudioCall {
+  agentId: string;
+  agentName: string;
+  args: ManaStudioArgs;
+}
+
+const resultSchema = z.looseObject({ ok: z.boolean().optional(), error: z.string().optional() });
+export type ManaStudioResult = z.infer<typeof resultSchema>;
+export type ManaStudioHandler = (call: ManaStudioCall) => Promise<ManaStudioResult>;
+
+let handler: ManaStudioHandler | null = null;
+
+export function setManaStudioHandler(next: ManaStudioHandler | null): void {
+  handler = next;
+}
+
+export const handleManaStudioTool = Effect.fn("ManaStudioTool.handle")(function* (
+  tool: string,
+  args: unknown,
+  agent: { id: string; name: string } | undefined,
+) {
+  if (tool !== MANA_STUDIO_TOOL) return null;
+  const run = handler;
+  if (!run) return openBotToolFailure("mana_studio works only on a ManaBot server with Mana Studio.");
+  if (!agent) return openBotToolFailure("The calling OpenBot agent is unknown.");
+  const parsed = manaStudioToolSchema.safeParse(args);
+  if (!parsed.success) return openBotToolFailure(`${z.prettifyError(parsed.error)}\nCorrect the arguments and retry.`);
+  const result = yield* Effect.tryPromise({
+    try: () => run({ agentId: agent.id, agentName: agent.name, args: parsed.data }),
+    catch: (cause) => cause,
+  }).pipe(
+    Effect.map((value) => resultSchema.parse(value)),
+    Effect.catch((cause) =>
+      Effect.succeed<ManaStudioResult>({ ok: false, error: cause instanceof Error ? cause.message : String(cause) }),
+    ),
+  );
+  return result.ok === false ? openBotToolFailure(result.error ?? "mana_studio failed.") : openBotToolResult(result);
+});

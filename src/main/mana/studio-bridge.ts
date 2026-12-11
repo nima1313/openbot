@@ -73,6 +73,7 @@ const sessionStateSchema = z.object({
   title: z.string().nullish(),
   status: z.string().nullish(),
   summary: z.string().nullish(),
+  starter: z.string().nullish(),
   updatedAt: z.number().nullish(),
   createdAt: z.number().nullish(),
   archived: z.boolean().optional(),
@@ -106,6 +107,20 @@ const remoteResultSchema = z.looseObject({
 type RemoteResult = z.infer<typeof remoteResultSchema>;
 
 const routingSchema = z.record(z.string(), z.string());
+
+/** Sessions started or watched through the mana_studio tool: who owns them and where they run. */
+const ownerSchema = z.object({
+  agentId: z.string(),
+  agent: z.string(),
+  account: z.enum(MANA_ACCOUNTS),
+  title: z.string().optional(),
+  project: z.string().optional(),
+  createdAt: z.number().optional(),
+  linked: z.array(z.string()).optional(),
+});
+export type SessionOwner = z.infer<typeof ownerSchema>;
+const ownersSchema = z.record(z.string(), ownerSchema);
+export type SessionOwners = z.infer<typeof ownersSchema>;
 
 const shownSchema = z.object({
   key: z.string(),
@@ -142,6 +157,8 @@ export class StudioBridge {
   readonly #host: StudioBridgeHost;
   readonly #dir: string;
   readonly #routing: string;
+  readonly #ownersFile: string;
+  readonly #seen = new Map<string, SessionState & { account: ManaAccount; owners: string[] }>();
   readonly #now: () => number;
   readonly #log: (line: string) => void;
   readonly #uploaded = new Map<ManaAccount, string>();
@@ -155,6 +172,7 @@ export class StudioBridge {
     this.#host = options.host;
     this.#dir = join(home, "mana-bridge");
     this.#routing = join(home, "home/OpenBot/Shared/studio/session-accounts.json");
+    this.#ownersFile = join(this.#dir, "owners.json");
     this.#now = options.now ?? Date.now;
     mkdirSync(this.#dir, { recursive: true });
     const file = join(this.#dir, "bridge.log");
@@ -238,6 +256,11 @@ export class StudioBridge {
     return remoteResultSchema.parse(await this.#remote(account, command, args, timeoutSeconds));
   }
 
+  /** Run a bridge_remote.py command in an account (the mana_studio tool); the caller parses the answer. */
+  remote(account: ManaAccount, command: string, args: unknown, timeoutSeconds = 180): Promise<unknown> {
+    return this.#remote(account, command, args, timeoutSeconds);
+  }
+
   async #ensureRemote(account: ManaAccount): Promise<void> {
     if (this.#uploaded.get(account) === this.#remoteHash) return;
     const file = `${REMOTE_DIR}/bridge_remote.py`;
@@ -259,21 +282,67 @@ export class StudioBridge {
     const routed = Object.entries(this.routing())
       .filter(([, value]) => value === account)
       .map(([sid]) => sid);
+    const owners = Object.fromEntries(
+      Object.entries(this.owners()).map(([sid, owner]) => [sid, [owner.agent, ...(owner.linked ?? [])]]),
+    );
     const snap = await this.#remote(
       account,
       "watch",
-      { since, max: WATCH_SECONDS, sessions: routed },
+      { since, max: WATCH_SECONDS, sessions: routed, owners },
       WATCH_SECONDS + 90,
     );
     return snapshotSchema.parse(snap);
   }
 
+  /** Session -> account: the tool's own record first, then the router file of earlier versions; default nima. */
   routing(): Record<string, string> {
+    let legacy: Record<string, string> = {};
     try {
-      return routingSchema.parse(JSON.parse(readFileSync(this.#routing, "utf8")));
+      legacy = routingSchema.parse(JSON.parse(readFileSync(this.#routing, "utf8")));
+    } catch {}
+    const own = Object.fromEntries(Object.entries(this.owners()).map(([sid, owner]) => [sid, owner.account]));
+    return { ...legacy, ...own };
+  }
+
+  accountOf(sid: string): ManaAccount {
+    const account = this.routing()[sid];
+    return MANA_ACCOUNTS.find((candidate) => candidate === account) ?? "nima";
+  }
+
+  owners(): SessionOwners {
+    try {
+      return ownersSchema.parse(JSON.parse(readFileSync(this.#ownersFile, "utf8")));
     } catch {
       return {};
     }
+  }
+
+  /** Change the owners record; the legacy router file follows, so studio.py users keep the same account. */
+  updateOwners(change: (owners: SessionOwners) => void): SessionOwners {
+    const owners = this.owners();
+    change(owners);
+    writeFileSync(`${this.#ownersFile}.tmp`, JSON.stringify(owners, null, 1));
+    renameSync(`${this.#ownersFile}.tmp`, this.#ownersFile);
+    try {
+      let legacy: Record<string, string> = {};
+      try {
+        legacy = routingSchema.parse(JSON.parse(readFileSync(this.#routing, "utf8")));
+      } catch {}
+      for (const [sid, owner] of Object.entries(owners))
+        if (owner.account !== "nima" || legacy[sid]) legacy[sid] = owner.account;
+      writeFileSync(`${this.#routing}.tmp`, JSON.stringify(legacy, null, 1));
+      renameSync(`${this.#routing}.tmp`, this.#routing);
+    } catch {}
+    return owners;
+  }
+
+  /** What the last watch saw of a session (where it runs): state, starter, agent names linked to it. */
+  seen(sid: string): (SessionState & { account: ManaAccount; owners: string[] }) | undefined {
+    return this.#seen.get(sid);
+  }
+
+  seenSessions(): [string, SessionState & { account: ManaAccount; owners: string[] }][] {
+    return [...this.#seen.entries()];
   }
 
   #agentFor(names: readonly string[] | undefined): BridgeAgent | null {
@@ -423,8 +492,13 @@ export class StudioBridge {
     const asked = new Set(snap.asks.map((ask) => ask.session));
     const carded = new Set(snap.cards.map((card) => card.session).filter(Boolean));
     for (const [sid, state] of Object.entries(snap.sessions)) {
-      if ((routing[sid] ?? "nima") !== account || state.archived) continue;
-      const agent = this.#agentFor(snap.owners[sid]);
+      if ((routing[sid] ?? "nima") !== account) continue;
+      this.#seen.set(sid, { ...state, account, owners: snap.owners[sid] ?? [] });
+      if (state.archived) continue;
+      const own = this.owners()[sid];
+      const agent =
+        (own && this.#host.agents().find((candidate) => candidate.id === own.agentId)) ??
+        this.#agentFor([...(state.starter ? [state.starter] : []), ...(snap.owners[sid] ?? [])]);
       if (!agent) continue;
       const updated = state.updatedAt ?? 0;
       const running = state.work?.state === "running" || (state.work?.active ?? 0) > 0;

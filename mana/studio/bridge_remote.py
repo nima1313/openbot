@@ -9,6 +9,9 @@ through the hub and calls it there. It reads Mana Studio and Mana Terminal and a
   bridge_remote.py answer-card <base64 JSON {card, decision: approve|reject}>
   bridge_remote.py answer-ask  <base64 JSON {ask, session, action: approve|reject|send|_text, text, values}>
       Relay Nima's press once. Results: answered | gone (no longer waiting; nothing sent) | refused | error.
+  bridge_remote.py projects | start | send | status | stop | probe <base64 JSON>
+      The mana_studio agent tool (src/main/mana/studio-tool.ts). OpenBot checks who may act on which session; this
+      side only does the Studio work. Messages are sent under the calling agent's own name.
 
 Owners: sessions an OpenBot agent started or watches. Sources: the bridge's own list (argument), the crew tool's
 owned.json / linked.json of earlier versions, and the session row's startedBy. Sessions Nima runs himself in Studio
@@ -51,6 +54,20 @@ def api(method, path, body=None):
             return json.loads(r.read())
     except Exception as e:
         return {"ok": False, "error": "Studio not reachable: %s" % e}
+
+
+def legacy_starters():
+    """{sid: agent name} of sessions started with the crew tool of earlier versions (owned.json)."""
+    res = {}
+    for d in LEGACY_DIRS:
+        try:
+            data = json.loads((Path(d) / "owned.json").read_text())
+        except Exception:
+            continue
+        for sid, v in data.items():
+            if isinstance(v, dict) and isinstance(v.get("agent"), str):
+                res.setdefault(sid, v["agent"])
+    return res
 
 
 def legacy_owners():
@@ -160,12 +177,13 @@ def receipt_kind(r):
 
 
 def session_states(rows, sids, work):
-    res = {}
+    res, starters = {}, legacy_starters()
     for sid in sids:
         s = rows.get(sid)
         if not isinstance(s, dict): continue
         w = work.get(sid) or {}
-        res[sid] = {"title": s.get("title"), "status": s.get("status"), "summary": (s.get("summary") or "")[:600],
+        by = starters.get(sid) or s.get("startedBy")
+        res[sid] = {"title": s.get("title"), "status": s.get("status"), "starter": by if isinstance(by, str) else None, "summary": (s.get("summary") or "")[:600],
                     "updatedAt": s.get("updatedAt"), "createdAt": s.get("createdAt"), "archived": bool(s.get("archived")),
                     "receipt": receipt_kind(s.get("receipt")),
                     "work": {k: w.get(k) for k in ("state", "active", "agents", "jobs", "approvals")}}
@@ -306,10 +324,202 @@ def cmd_answer_ask(args):
          "viaWake": bool(item.get("viaWake"))})
 
 
+# ---------------------------------------------------------------- the mana_studio agent tool
+
+
+def projects():
+    """Live Studio projects by slug: {slug: {slug, name, dir, machine}}; machine None = this Studio's own machine."""
+    raw = firebase.read(APP + "/data/config/projects") or {}
+    return {k: {"slug": k, "name": v.get("name") or k, "dir": v.get("dir"), "machine": v.get("machine") or None}
+            for k, v in raw.items() if isinstance(v, dict) and v.get("dir")}
+
+
+def cmd_projects(args):
+    out({"ok": True, "device": CFG.get("device_label"), "projects": sorted(projects().values(), key=lambda p: (p["name"].lower(), p["slug"]))})
+
+
+def worktree_key(name):
+    return "w" + "_".join(format(ord(c), "x") for c in str(name))
+
+
+def b36(n):
+    res = ""
+    while n: n, r = divmod(n, 36); res = "0123456789abcdefghijklmnopqrstuvwxyz"[r] + res
+    return res or "0"
+
+
+def sender(agent):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(agent).lower()).strip("-")[:40] or "agent"
+    return {"id": "openbot-" + slug, "title": str(agent)[:80] + " (OpenBot agent)", "TASK_NODE": "", "chatId": ""}
+
+
+def send_as(sid, text, agent):
+    """One message to a session from an OpenBot agent, shown under the agent's name. No reply wake: the OpenBot
+    bridge wakes the agent when the session finishes. Same steps as Studio's own peer and liaison messages."""
+    import studio_messages as m
+    m.checked_key(sid)
+    if not isinstance(text, str) or not text.strip() or len(text) > 30000:
+        return {"ok": False, "error": "message must be nonempty text, at most 30000 characters"}
+    dest = m.ensure_chat(CFG, sid)
+    who = sender(agent)
+    tid, eid = "t" + uuid.uuid4().hex, "e" + uuid.uuid4().hex
+    ctx = {"id": tid, "hop": 1, "reply": False}
+    m.save_event(APP, tid, eid, {"from": who, "to": m.identity(CFG, dest), "text": text, "status": "sending", "hop": 1,
+                                 "expectReply": False, "chatId": dest["chatId"], "messageId": "", "queueId": ""}, created=m.now_ms())
+    payload = (m.target_header(CFG, dest) + "FROM_SESSION: " + m.line(who) + "\nTHREAD: " + m.line(ctx) + "\n" + m.POLICY + "\n---\n" + text)
+    try:
+        import studio_query_limit as Q
+        a = Q.rpc("begin", session=sid, chat=dest["chatId"], request="openbot-" + eid, body=text)
+        payload = Q.stamp(payload, a["token"])
+    except Exception:
+        pass
+    res = {"threadId": tid, "eventId": eid, "chatId": dest["chatId"]}
+    try:
+        from studio_query_guard import ask
+        model = dest.get("model") or "auto"
+        h = ask(dest["chatId"], payload, model=model, path=(APP.split("/file-system/", 1)[1] + "/data/sessions/" + sid),
+                effort=dest.get("effort") if model != "auto" else None, verbose=False, notify=False)
+    except Exception as exc:
+        name = type(exc).__name__
+        patch = {"status": "failed" if name == "QueryLimitReached" else "unknown",
+                 "error": ("Studio's query limit: " if name == "QueryLimitReached" else "send outcome uncertain; check status before sending again: ") + str(exc)[:300]}
+        m.save_event(APP, tid, eid, patch)
+        return dict(res, ok=False, **patch)
+    patch = {"messageId": h.message_id or "", "queueId": h.queue_id or "",
+             "status": "queued" if h.queue_id and not h.message_id else "delivered"}
+    m.save_event(APP, tid, eid, patch)
+    return dict(res, ok=True, **patch)
+
+
+def cmd_start(args):
+    """args: agent, project (slug in this account), title, brief, model, group (sidebar group name or None)."""
+    if not model_ok(args.get("model")):
+        return out({"ok": False, "error": "model %s is not allowed: use %s (default) or a lighter Sonnet/Haiku model" % (args.get("model"), CAPTAIN_MODEL)})
+    p = projects().get(args.get("project"))
+    if not p:
+        return out({"ok": False, "error": "unknown project slug %r in this account" % args.get("project")})
+    now = int(time.time() * 1000)
+    import random, string
+    sid = "s" + b36(now) + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(4))
+    agent, slug, d = args["agent"], p["slug"], p["dir"]
+    row = {"id": sid, "title": args["title"] + " \u00b7 " + agent, "startedBy": agent, "titleAuto": False, "folder": slug, "dir": d,
+           "worktrees": {worktree_key(slug): {"name": slug, "dir": d}}, "status": "idle", "model": args["model"],
+           "effort": firebase.read(APP + "/data/config/defaultEffort") or "high",
+           "createdAt": now, "updatedAt": now, "metadata": {"type": "entry", "createdAt": now, "updatedAt": now}}
+    if p["machine"]: row["machine"] = p["machine"]
+    if args.get("group"):
+        for gid, g in (firebase.read(APP + "/data/groups") or {}).items():
+            if isinstance(g, dict) and g.get("name") == args["group"]:
+                row["group"] = gid; row["order"] = 0; break
+    firebase.write(APP + "/data/sessions/" + sid, row)
+    brief = ("CAPTAIN: %s (an OpenBot agent that started this session and will read your summary). Report with your "
+             "normal status and summary.\n\n%s" % (agent, args["brief"]))
+    sent = send_as(sid, brief, agent)
+    out({"ok": bool(sent.get("ok")), "session": sid, "project": slug, "machine": p["machine"] or CFG.get("device_label"),
+         "dir": d, "send": sent})
+
+
+CAPTAIN_MODEL = "anthropic/claude-opus-5-5"   # Nima's rule: captain sessions run at most on Opus 5.5
+
+
+def model_ok(m):
+    return m == CAPTAIN_MODEL or bool(re.fullmatch(r"anthropic/claude-(sonnet|haiku)-[0-9][0-9a-z.-]*", m or ""))
+
+
+def cmd_send(args):
+    sid = args.get("session") or ""
+    row = firebase.read(APP + "/data/sessions/" + sid) or {}
+    if not row:
+        return out({"ok": False, "error": "no such session in this account"})
+    note = None
+    if not model_ok(row.get("model")):   # an older session on a stronger model: move it down before it spends a query
+        firebase.update(APP + "/data/sessions/" + sid, {"model": CAPTAIN_MODEL})
+        note = "session model %s -> %s (captain sessions run at most on Opus 5.5)" % (row.get("model"), CAPTAIN_MODEL)
+    res = send_as(sid, "CAPTAIN: %s\n\n%s" % (args["agent"], args["text"]), args["agent"])
+    if note: res["note"] = note
+    out(res)
+
+
+def recent(chat, n):
+    ms = firebase.read(UID + "/chats/" + chat + "/messages", limit_to_last=max(n, 1) + 2) or {}
+    rows = sorted((v for k, v in ms.items() if k != "__root__" and isinstance(v, dict)), key=lambda v: int(v.get("timestamp") or 0))
+    res = []
+    for v in rows[-n:]:
+        text = v.get("content") or "".join(str(e.get("content") or "") for e in arr(v.get("streamEvents")) if e.get("type") == "content")
+        res.append({"from": v.get("sender"), "generating": v.get("isGenerating"), "at": v.get("timestamp"), "text": text[:1500]})
+    return res
+
+
+def cmd_status(args):
+    sid = args.get("session") or ""
+    s = firebase.read(APP + "/data/sessions/" + sid) or {}
+    if not s:
+        return out({"ok": False, "error": "no such session in this account"})
+    w = (api("GET", "/work").get("sessions") or {}).get(sid) or {}
+    rc = s.get("receipt")
+    out({"ok": True, "title": s.get("title"), "status": s.get("status"), "summary": s.get("summary"), "receipt": rc,
+         "receiptMissing": (not rc) and s.get("status") in ("idle", "review") and w.get("state") != "running",
+         "updatedAt": s.get("updatedAt"), "model": s.get("model"),
+         "work": {k: w.get(k) for k in ("state", "active", "agents", "jobs", "approvals")},
+         "waitingForApproval": (w.get("approvals") or 0) > 0,
+         "recent": recent(s["chatId"], int(args.get("last") or 3)) if s.get("chatId") else []})
+
+
+def cmd_stop(args):
+    sid = args.get("session") or ""
+    w = (api("GET", "/work").get("sessions") or {}).get(sid) or {}
+    res = []
+    for iid, it in (w.get("items") or {}).items():
+        if it.get("state") in TERMINAL: continue
+        res.append(dict({"item": iid, "kind": it.get("kind")}, **api("POST", "/work/stop", {"session": sid, "id": iid})))
+    out({"ok": True, "stopped": res})
+
+
+def cmd_usage(args):
+    """Studio queries used in the last 24 h by the given sessions (this account's query ledger)."""
+    want, cut, used = set(args.get("sessions") or []), time.time() - 86400, 0
+    try:
+        ledger = json.loads((STUDIO / "state" / "query-limit.json").read_text()).get("messages") or {}
+    except Exception:
+        ledger = {}
+    for r in ledger.values():
+        if isinstance(r, dict) and r.get("session") in want and (r.get("at") or 0) >= cut:
+            used += int(r.get("used") or 0)
+    out({"ok": True, "used": used})
+
+
+def cmd_probe(args):
+    """For moving a session between accounts: is it quiet here, which messages its chat has, which machines are paired."""
+    sid = args.get("session") or ""
+    row = firebase.read(APP + "/data/sessions/" + sid) or {}
+    res = {"ok": True, "exists": bool(row), "archived": bool(row.get("archived")), "folder": row.get("folder"),
+           "title": row.get("title"), "device": CFG.get("device_label")}
+    try:
+        from studio_session import session_machine
+        res["machine"] = session_machine(CFG, row)
+    except Exception:
+        res["machine"] = row.get("machine") or CFG.get("device_label")
+    w = (api("GET", "/work").get("sessions") or {}).get(sid) or {}
+    res["work"] = {k: w.get(k) for k in ("state", "active", "jobs", "agents", "approvals")}
+    if row.get("chatId"):
+        meta = firebase.read(UID + "/chats-metadata/" + row["chatId"]) or {}
+        ms = firebase.read(UID + "/chats/" + row["chatId"] + "/messages", shallow=True) or {}
+        res["generating"] = bool(meta.get("isGenerating"))
+        res["messages"] = sorted(k for k in ms if k != "__root__")
+    try:
+        import mana_terminal as MT
+        devs = (MT.devices() or {}).get("devices") or {}
+        res["policies"] = {str(d.get("label")): d.get("policy") for d in devs.values() if isinstance(d, dict)}
+    except Exception as exc:
+        res["policies"] = None; res["machinesError"] = str(exc)[:200]
+    out(res)
+
+
 def main():
     cmd = sys.argv[1]
     args = json.loads(base64.b64decode(sys.argv[2]).decode()) if len(sys.argv) > 2 else {}
-    {"watch": cmd_watch, "answer-card": cmd_answer_card, "answer-ask": cmd_answer_ask}[cmd](args)
+    {"watch": cmd_watch, "answer-card": cmd_answer_card, "answer-ask": cmd_answer_ask, "projects": cmd_projects,
+     "start": cmd_start, "send": cmd_send, "status": cmd_status, "stop": cmd_stop, "probe": cmd_probe, "usage": cmd_usage}[cmd](args)
 
 
 if __name__ == "__main__":

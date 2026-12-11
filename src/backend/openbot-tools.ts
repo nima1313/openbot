@@ -42,6 +42,7 @@ import {
   listLibraryFoldersToolSchema,
   organizeLibraryToolSchema,
 } from "./agent/library-folder-tools";
+import { MANA_STUDIO_TOOL_DEFINITIONS } from "./agent/mana-studio-tool";
 import { MCP_SERVER_TOOL_DEFINITIONS } from "./agent/mcp-tools";
 import { MEMORY_RECALL_TOOL_DEFINITIONS } from "./agent/memory-tool-inputs";
 import {
@@ -342,6 +343,7 @@ export const OPENBOT_TOOL_DEFINITIONS: readonly OpenBotToolDefinition[] = [
   ...WORKFLOW_TOOL_DEFINITIONS,
   WORKFLOW_ANSWER_TOOL_DEFINITION,
   ...CRM_TOOL_DEFINITIONS,
+  ...MANA_STUDIO_TOOL_DEFINITIONS,
   ...CREDIT_MEDIA_TOOL_DEFINITIONS,
   ...MCP_SERVER_TOOL_DEFINITIONS,
   {

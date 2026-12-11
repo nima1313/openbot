@@ -241,6 +241,7 @@ import {
   organizeLibraryToolSchema,
 } from "./library-folder-tools";
 import type { MailboxSync } from "./mailbox-sync";
+import { handleManaStudioTool } from "./mana-studio-tool";
 import {
   type AgentMcpServers,
   findAgentMcpTool,
@@ -2664,6 +2665,13 @@ export class OpenBotToolRouter {
       new Set(withoutWorkflowBuilder(this.#hooks.listAgents()).map((agent) => agent.id)),
     );
     if (flowResult) return flowResult;
+
+    const manaResult = yield* handleManaStudioTool(
+      params.tool,
+      params.arguments,
+      this.#hooks.listAgents().find((agent) => agent.id === senderAgentId),
+    );
+    if (manaResult) return manaResult;
 
     if (CRM_TOOL_NAMES.has(params.tool)) {
       if (this.#fromRemoteMember(senderAgentId, params.turnId))

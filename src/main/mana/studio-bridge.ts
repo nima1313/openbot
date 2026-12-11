@@ -1,0 +1,515 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import type { UiBlockSpec } from "@openbot/contracts/ui-blocks";
+import { z } from "zod";
+import REMOTE_SOURCE from "../../../mana/studio/bridge_remote.py?raw";
+import type { ManaHub } from "./mana-hub";
+import {
+  ASK_NO,
+  ASK_SEND,
+  ASK_YES,
+  blockIdFor,
+  CARD_APPROVE,
+  CARD_REJECT,
+  decisionCardSpec,
+  permissionCardSpec,
+  questionCardSpec,
+  readCardAnswer,
+  studioAskSchema,
+  studioCardSchema,
+} from "./studio-cards";
+
+/**
+ * ManaBot: Mana Studio, natively. Watches Studio in every Mana account and, with no model turn in between:
+ * - shows Mana Terminal permission cards and Studio questions as cards in the chat of the agent that owns the session
+ *   (a card with no session goes to that account's own agent, e.g. "Mana: Nima"); Nima's press goes straight to Mana;
+ * - wakes the owning agent through its "Mana Studio events" routine when its session finishes or needs a human.
+ * Sessions Nima runs himself in Studio are left alone (their cards and questions stay in Studio).
+ *
+ * Files (in MANABOT_HOME, default /workspace/manabot): mana-bridge/state.json (what was seen and shown),
+ * mana-bridge/mode ("live", or "shadow" = only log; the default is shadow), mana-bridge/PAUSED (stop),
+ * mana-bridge/bridge.log. Session routing: home/OpenBot/Shared/studio/session-accounts.json (default nima).
+ */
+
+export const MANA_ACCOUNTS = ["nima", "nima2", "sajad"] as const;
+export type ManaAccount = (typeof MANA_ACCOUNTS)[number];
+export const ACCOUNT_AGENT_NAMES: Record<ManaAccount, string> = {
+  nima: "Mana: Nima",
+  nima2: "Mana: Nima 2",
+  sajad: "Mana: Sajad",
+};
+export const EVENTS_ROUTINE_NAME = "Mana Studio events";
+const EVENTS_ROUTINE_INSTRUCTION = [
+  "A Mana Studio session you own changed. OpenBot's Mana bridge sent this; no agent relayed it.",
+  "Read the event below. finished: check the session's result (studio.py status) and report it to Nima the way your",
+  "task asked, or continue your plan. needs-attention: tell Nima what the session needs, in one or two lines.",
+  "Questions and permission cards for Nima already show as cards in your chat: never answer them yourself.",
+  "Do not poll or sleep; you are woken again when something changes.",
+].join(" ");
+const REMOTE_DIR = "/workspace/.manabot-bridge";
+const WATCH_SECONDS = 240;
+const STUCK_MS = 15 * 60_000;
+
+export interface BridgeAgent {
+  id: string;
+  name: string;
+}
+
+export interface ServerCard {
+  blockId: string;
+  spec: UiBlockSpec;
+  confirmed?: { actionId: string; run: () => Promise<Record<string, string>> };
+}
+
+export interface StudioBridgeHost {
+  agents(): BridgeAgent[];
+  postCard(agentId: string, key: string, card: ServerCard, respond: (result: unknown) => void): boolean;
+  closeCard(key: string, outcome: string): void;
+  wake(agentId: string, routineName: string, instruction: string, payload: string): Promise<void>;
+}
+
+const sessionStateSchema = z.object({
+  title: z.string().nullish(),
+  status: z.string().nullish(),
+  summary: z.string().nullish(),
+  updatedAt: z.number().nullish(),
+  createdAt: z.number().nullish(),
+  archived: z.boolean().optional(),
+  receipt: z.string().nullish(),
+  work: z
+    .object({
+      state: z.string().nullish(),
+      active: z.number().nullish(),
+      jobs: z.number().nullish(),
+      approvals: z.number().nullish(),
+    })
+    .optional(),
+});
+export type SessionState = z.infer<typeof sessionStateSchema>;
+
+/** What bridge_remote.py watch prints (one account). Unknown fields are dropped; a bad item fails the whole read. */
+export const snapshotSchema = z.object({
+  sig: z.string().catch("-"),
+  cards: z.array(studioCardSchema).catch([]),
+  asks: z.array(studioAskSchema).catch([]),
+  sessions: z.record(z.string(), sessionStateSchema).catch({}),
+  owners: z.record(z.string(), z.array(z.string())).catch({}),
+});
+export type Snapshot = z.infer<typeof snapshotSchema>;
+
+const remoteResultSchema = z.looseObject({
+  result: z.string().optional(),
+  error: z.string().optional(),
+  detail: z.string().optional(),
+});
+type RemoteResult = z.infer<typeof remoteResultSchema>;
+
+const routingSchema = z.record(z.string(), z.string());
+
+const shownSchema = z.object({
+  key: z.string(),
+  account: z.enum(MANA_ACCOUNTS),
+  agentId: z.string(),
+  kind: z.enum(["card", "ask"]),
+  id: z.string(),
+  at: z.number(),
+  live: z.boolean(),
+  answered: z.boolean().optional(),
+});
+
+const bridgeStateSchema = z.object({
+  boot: z.number().catch(0),
+  finished: z.record(z.string(), z.number()).catch({}),
+  attention: z.record(z.string(), z.string()).catch({}),
+  shown: z.record(z.string(), shownSchema).catch({}),
+});
+type BridgeState = z.infer<typeof bridgeStateSchema>;
+
+export interface StudioBridgeOptions {
+  hub: ManaHub;
+  host: StudioBridgeHost;
+  home?: string;
+  log?: (line: string) => void;
+  now?: () => number;
+}
+
+const FINISHED = new Set(["idle", "review", "done"]);
+const NEEDS_YOU = new Set(["needs-you", "blocked"]);
+
+export class StudioBridge {
+  readonly #hub: ManaHub;
+  readonly #host: StudioBridgeHost;
+  readonly #dir: string;
+  readonly #routing: string;
+  readonly #now: () => number;
+  readonly #log: (line: string) => void;
+  readonly #uploaded = new Map<ManaAccount, string>();
+  readonly #remoteHash = createHash("sha1").update(REMOTE_SOURCE).digest("hex").slice(0, 12);
+  #state: BridgeState;
+  #stopped = false;
+
+  constructor(options: StudioBridgeOptions) {
+    const home = options.home ?? process.env.MANABOT_HOME ?? "/workspace/manabot";
+    this.#hub = options.hub;
+    this.#host = options.host;
+    this.#dir = join(home, "mana-bridge");
+    this.#routing = join(home, "home/OpenBot/Shared/studio/session-accounts.json");
+    this.#now = options.now ?? Date.now;
+    mkdirSync(this.#dir, { recursive: true });
+    const file = join(this.#dir, "bridge.log");
+    this.#log =
+      options.log ??
+      ((line) => {
+        try {
+          writeFileSync(file, `${new Date().toISOString()} ${line}\n`, { flag: "a" });
+        } catch {}
+      });
+    this.#state = this.#load();
+    // Cards from an earlier start were expired by OpenBot's restart recovery: show the ones still waiting again.
+    this.#state.boot = this.#now();
+    this.#state.shown = {};
+    this.#save();
+  }
+
+  get live(): boolean {
+    try {
+      return readFileSync(join(this.#dir, "mode"), "utf8").trim() === "live";
+    } catch {
+      return false;
+    }
+  }
+
+  get paused(): boolean {
+    return existsSync(join(this.#dir, "PAUSED"));
+  }
+
+  start(): void {
+    this.#log(`start (remote ${this.#remoteHash}, ${this.live ? "live" : "shadow"})`);
+    for (const account of MANA_ACCOUNTS) void this.#loop(account);
+  }
+
+  stop(): void {
+    this.#stopped = true;
+  }
+
+  async #loop(account: ManaAccount): Promise<void> {
+    let since = "-";
+    let failures = 0;
+    while (!this.#stopped) {
+      if (this.paused) {
+        await sleep(15_000);
+        continue;
+      }
+      try {
+        const snap = await this.watch(account, since);
+        since = snap.sig;
+        failures = 0;
+        await this.handle(account, snap);
+      } catch (error) {
+        failures += 1;
+        this.#log(`${account}: ${error instanceof Error ? error.message : String(error)}`.slice(0, 400));
+        if (failures > 2) this.#uploaded.delete(account);
+        await sleep(Math.min(15_000 * failures, 120_000));
+      }
+    }
+  }
+
+  async #remote(account: ManaAccount, command: string, args: unknown, timeoutSeconds: number): Promise<unknown> {
+    await this.#ensureRemote(account);
+    const arg = Buffer.from(JSON.stringify(args)).toString("base64");
+    const result = await this.#hub.shell(
+      account,
+      `cd /workspace && .venv/bin/python ${REMOTE_DIR}/bridge_remote.py ${command} ${arg}`,
+      timeoutSeconds,
+    );
+    const line = result.stdout
+      .split("\n")
+      .reverse()
+      .find((candidate) => candidate.startsWith("{"));
+    if (!line) {
+      this.#uploaded.delete(account);
+      throw new Error(`${command}: no answer (${result.code}) ${result.stderr.slice(-300)}`);
+    }
+    return JSON.parse(line);
+  }
+
+  async #run(account: ManaAccount, command: string, args: unknown, timeoutSeconds: number): Promise<RemoteResult> {
+    return remoteResultSchema.parse(await this.#remote(account, command, args, timeoutSeconds));
+  }
+
+  async #ensureRemote(account: ManaAccount): Promise<void> {
+    if (this.#uploaded.get(account) === this.#remoteHash) return;
+    const file = `${REMOTE_DIR}/bridge_remote.py`;
+    const check = await this.#hub.shell(account, `cat ${REMOTE_DIR}/version 2>/dev/null`, 60);
+    if (check.stdout.trim() !== this.#remoteHash) {
+      const body = Buffer.from(REMOTE_SOURCE).toString("base64");
+      const put = await this.#hub.shell(
+        account,
+        `mkdir -p ${REMOTE_DIR} && echo ${body} | base64 -d > ${file}.tmp && mv ${file}.tmp ${file} && echo ${this.#remoteHash} > ${REMOTE_DIR}/version && echo ok`,
+        60,
+      );
+      if (!put.stdout.includes("ok")) throw new Error(`upload failed: ${put.stderr.slice(-200)}`);
+      this.#log(`${account}: bridge ${this.#remoteHash} uploaded`);
+    }
+    this.#uploaded.set(account, this.#remoteHash);
+  }
+
+  async watch(account: ManaAccount, since: string): Promise<Snapshot> {
+    const routed = Object.entries(this.routing())
+      .filter(([, value]) => value === account)
+      .map(([sid]) => sid);
+    const snap = await this.#remote(
+      account,
+      "watch",
+      { since, max: WATCH_SECONDS, sessions: routed },
+      WATCH_SECONDS + 90,
+    );
+    return snapshotSchema.parse(snap);
+  }
+
+  routing(): Record<string, string> {
+    try {
+      return routingSchema.parse(JSON.parse(readFileSync(this.#routing, "utf8")));
+    } catch {
+      return {};
+    }
+  }
+
+  #agentFor(names: readonly string[] | undefined): BridgeAgent | null {
+    if (!names?.length) return null;
+    const agents = this.#host.agents();
+    for (const name of names) {
+      const found = agents.find((agent) => agent.name === name);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  async handle(account: ManaAccount, snap: Snapshot): Promise<void> {
+    const live = this.live;
+    const routing = this.routing();
+    const seenKeys = new Set<string>();
+
+    for (const card of snap.cards) {
+      const key = `card:${account}:${card.card}`;
+      seenKeys.add(key);
+      if (this.#done(key, live)) continue;
+      // A session with no agent = Nima's own Studio session: the card stays in Studio. No session = an agent's own
+      // command through Mana Terminal: the account's agent shows it.
+      const agent = card.session ? this.#agentFor(card.owners) : this.#agentFor([ACCOUNT_AGENT_NAMES[account]]);
+      if (!agent) continue;
+      if (card.expiresAt && card.expiresAt - this.#now() < 30_000) continue;
+      const spec = permissionCardSpec(card, account);
+      if (!spec) continue;
+      this.#log(
+        `${account}: card ${card.card} (${card.session ?? "no session"}) -> ${agent.name}${live ? "" : " [shadow]"}`,
+      );
+      if (!live) {
+        this.#state.shown[key] = {
+          key,
+          account,
+          agentId: agent.id,
+          kind: "card",
+          id: card.card,
+          at: this.#now(),
+          live,
+        };
+        continue;
+      }
+      const answer = (decision: string) => this.#run(account, "answer-card", { card: card.card, decision }, 120);
+      const posted = this.#host.postCard(
+        agent.id,
+        `${key}:${this.#state.boot}`,
+        {
+          blockId: blockIdFor("mana-card", card.card),
+          spec,
+          confirmed: {
+            actionId: CARD_APPROVE,
+            run: async () => {
+              const result = await answer("approve");
+              this.#log(`${account}: card ${card.card} approve -> ${String(result.result ?? "")}`);
+              if (result.result === "error") throw new Error(`Mana did not take the answer: ${result.error ?? ""}`);
+              this.#markAnswered(key);
+              return { result: String(result.result ?? "") };
+            },
+          },
+        },
+        (result) => {
+          const read = readCardAnswer(result);
+          if (read?.actionId !== CARD_REJECT) return;
+          this.#markAnswered(key);
+          answer("reject").then(
+            (done) => this.#log(`${account}: card ${card.card} reject -> ${String(done.result ?? "")}`),
+            (error: unknown) => this.#log(`${account}: card ${card.card} reject failed: ${String(error)}`),
+          );
+        },
+      );
+      if (posted)
+        this.#state.shown[key] = {
+          key,
+          account,
+          agentId: agent.id,
+          kind: "card",
+          id: card.card,
+          at: this.#now(),
+          live,
+        };
+    }
+
+    for (const ask of snap.asks) {
+      const key = `ask:${ask.ask}`;
+      seenKeys.add(key);
+      if (this.#done(key, live)) continue;
+      const agent = this.#agentFor(ask.owners);
+      if (!agent) continue;
+      const decision = ask.kind === "decision" ? decisionCardSpec(ask) : null;
+      const spec = decision ? decision.spec : questionCardSpec(ask, account);
+      if (!spec) continue;
+      this.#log(`${account}: ask ${ask.ask} (${ask.session}, ${ask.kind}) -> ${agent.name}${live ? "" : " [shadow]"}`);
+      if (!live) {
+        this.#state.shown[key] = { key, account, agentId: agent.id, kind: "ask", id: ask.ask, at: this.#now(), live };
+        continue;
+      }
+      const relay = (action: string, text: string, values: Record<string, string | string[]>) =>
+        this.#run(account, "answer-ask", { ask: ask.ask, session: ask.session, action, text, values }, 150);
+      const primary = decision ? ASK_SEND : ASK_YES;
+      const posted = this.#host.postCard(
+        agent.id,
+        `${key}:${this.#state.boot}`,
+        {
+          blockId: blockIdFor("mana-ask", ask.ask),
+          spec,
+          confirmed: {
+            actionId: primary,
+            run: async () => {
+              const result = await relay(decision ? "send" : ASK_YES, "", {});
+              this.#log(`${account}: ask ${ask.ask} ${primary} -> ${String(result.result ?? "")}`);
+              if (result.result === "error" || result.result === "refused")
+                throw new Error(`Studio did not take the answer: ${result.detail ?? ""}`);
+              this.#markAnswered(key);
+              return { result: String(result.result ?? "") };
+            },
+          },
+        },
+        (result) => {
+          const read = readCardAnswer(result);
+          if (!read || read.actionId === primary) return;
+          const action = read.actionId === ASK_NO ? "reject" : read.actionId === "_text" ? "_text" : null;
+          if (!action) return;
+          this.#markAnswered(key);
+          relay(action, read.text, {}).then(
+            (done) => this.#log(`${account}: ask ${ask.ask} ${action} -> ${String(done.result ?? "")}`),
+            (error: unknown) => this.#log(`${account}: ask ${ask.ask} ${action} failed: ${String(error)}`),
+          );
+        },
+      );
+      if (posted)
+        this.#state.shown[key] = { key, account, agentId: agent.id, kind: "ask", id: ask.ask, at: this.#now(), live };
+    }
+
+    // Cards and questions of this account that no longer wait: close them in chat.
+    for (const shown of Object.values(this.#state.shown)) {
+      if (shown.account !== account || seenKeys.has(shown.key)) continue;
+      delete this.#state.shown[shown.key];
+      if (shown.live && !shown.answered)
+        this.#host.closeCard(
+          `${shown.key}:${this.#state.boot}`,
+          shown.kind === "card" ? "No longer waiting: answered in Studio, or expired." : "Answered in Studio.",
+        );
+    }
+
+    // Session changes: only where the session runs (the Studio sync copies rows into every account).
+    const asked = new Set(snap.asks.map((ask) => ask.session));
+    const carded = new Set(snap.cards.map((card) => card.session).filter(Boolean));
+    for (const [sid, state] of Object.entries(snap.sessions)) {
+      if ((routing[sid] ?? "nima") !== account || state.archived) continue;
+      const agent = this.#agentFor(snap.owners[sid]);
+      if (!agent) continue;
+      const updated = state.updatedAt ?? 0;
+      const running = state.work?.state === "running" || (state.work?.active ?? 0) > 0;
+      const known = this.#state.finished[sid];
+      if (known === undefined) {
+        this.#state.finished[sid] = updated;
+        continue;
+      }
+      if (!running && FINISHED.has(String(state.status)) && state.summary && updated > known) {
+        this.#state.finished[sid] = updated;
+        if (updated > (state.createdAt ?? 0) + 5000) await this.#wake(agent, account, sid, "finished", state, live);
+        continue;
+      }
+      const why: string[] = [];
+      if (NEEDS_YOU.has(String(state.status)) && !asked.has(sid) && !carded.has(sid))
+        why.push(`status ${state.status}`);
+      if (running && !(state.work?.jobs ?? 0) && updated && this.#now() - updated > STUCK_MS)
+        why.push("no progress for 15+ min");
+      const mark = why.length ? `${why.join("|")}@${updated}` : "";
+      if (mark && this.#state.attention[sid] !== mark)
+        await this.#wake(agent, account, sid, "needs-attention", state, live, why);
+      if (mark) this.#state.attention[sid] = mark;
+      else delete this.#state.attention[sid];
+    }
+    this.#save();
+  }
+
+  /** Shown already: live cards always count; a card only logged in shadow mode is shown for real once live. */
+  #done(key: string, live: boolean): boolean {
+    const shown = this.#state.shown[key];
+    return shown !== undefined && (shown.live || !live);
+  }
+
+  #markAnswered(key: string): void {
+    const shown = this.#state.shown[key];
+    if (shown) shown.answered = true;
+    this.#save();
+  }
+
+  async #wake(
+    agent: BridgeAgent,
+    account: ManaAccount,
+    sid: string,
+    event: "finished" | "needs-attention",
+    state: SessionState,
+    live: boolean,
+    why: string[] = [],
+  ): Promise<void> {
+    this.#log(`${account}: ${event} ${sid} -> ${agent.name}${live ? "" : " [shadow]"}`);
+    if (!live) return;
+    const payload = JSON.stringify({
+      event,
+      session: sid,
+      account,
+      title: state.title,
+      status: state.status,
+      ...(why.length ? { why } : {}),
+      summary: state.summary,
+      receipt: state.receipt ?? null,
+    });
+    try {
+      await this.#host.wake(agent.id, EVENTS_ROUTINE_NAME, EVENTS_ROUTINE_INSTRUCTION, payload);
+    } catch (error) {
+      this.#log(`${account}: wake ${agent.name} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  #load(): BridgeState {
+    try {
+      return bridgeStateSchema.parse(JSON.parse(readFileSync(join(this.#dir, "state.json"), "utf8")));
+    } catch {
+      return { boot: 0, finished: {}, attention: {}, shown: {} };
+    }
+  }
+
+  #save(): void {
+    const file = join(this.#dir, "state.json");
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(`${file}.tmp`, JSON.stringify(this.#state));
+      renameSync(`${file}.tmp`, file);
+    } catch (error) {
+      this.#log(`state not saved: ${String(error)}`);
+    }
+  }
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

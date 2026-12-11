@@ -2660,6 +2660,86 @@ export class AttentionRegistry {
     });
   }
 
+  /**
+   * ManaBot: a card that OpenBot itself posts in an agent's chat, outside any model turn (Mana permission cards and
+   * Studio questions, see src/main/mana). `respond` gets the result a tool call would get; nothing reaches the model.
+   * Returns the request id, or null when the block is not valid. One key = one card: posting it again is a no-op.
+   */
+  surfaceServerUiBlock(input: {
+    agentId: string;
+    publicThreadId: string;
+    key: string;
+    block: SurfacedUiBlock;
+    respond: (result: unknown) => void;
+  }): string | null {
+    const requestId = `server-block:${input.key}`;
+    if (this.#prompts.has(requestId)) return requestId;
+    const questions = uiBlockFallbackQuestions(input.block.spec);
+    const uiBlock = normalizeConversationUiBlock({
+      version: UI_BLOCK_VERSION,
+      blockId: input.block.blockId,
+      spec: input.block.spec,
+      state: { status: "pending" },
+    });
+    if (!uiBlock || !validPromptQuestions(questions)) return null;
+    const turnId = requestId;
+    // A stand-in for the provider client: the answer goes to `respond`, never to a model. Only respond and running are
+    // read for a prompt that no turn owns.
+    const stub = {
+      provider: "codex",
+      running: false,
+      respond: (_id: RequestId, result: unknown) => input.respond(result),
+    };
+    // biome-ignore lint/nursery/noUnsafeTypeAssertion: a prompt outside any turn has no provider client to answer it.
+    const client = stub as unknown as AgentClient;
+    const messageId = this.#persistQuestionPrompt(
+      input.agentId,
+      input.publicThreadId,
+      turnId,
+      requestId,
+      questions,
+      uiBlock,
+    );
+    this.#prompts.set(requestId, {
+      client,
+      id: requestId,
+      responseKind: "ui-block",
+      params: { threadId: input.publicThreadId, turnId },
+      agentId: input.agentId,
+      publicThreadId: input.publicThreadId,
+      turnId,
+      messageId,
+      questions,
+      uiBlock: input.block,
+    });
+    this.#emit({
+      type: "prompt",
+      requestId,
+      agentId: input.agentId,
+      threadId: input.publicThreadId,
+      turnId,
+      questions,
+    });
+    this.#emitRuntimeSnapshot();
+    return requestId;
+  }
+
+  /** ManaBot: close a card from surfaceServerUiBlock that is no longer waiting (answered elsewhere, or expired). */
+  closeServerUiBlock(key: string, outcome: string): boolean {
+    const requestId = `server-block:${key}`;
+    const pending = this.#prompts.get(requestId);
+    if (!pending || pending.saving) return false;
+    this.#closePrompt(
+      requestId,
+      pending,
+      null,
+      { status: "expired" },
+      { status: "closed", outcome: outcome.slice(0, UI_BLOCK_LIMITS.outcome) },
+    );
+    this.#emitRuntimeSnapshot();
+    return true;
+  }
+
   #answerAutomatically(requestId: RequestId): void {
     const pending = this.#prompts.get(requestId);
     if (!pending?.uiBlock || !pending.autoAnswer) return;

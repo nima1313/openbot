@@ -243,6 +243,7 @@ import {
   AttentionRegistry,
   type LocalAttentionResponse,
   type PromptResponder,
+  type SurfacedUiBlock,
 } from "./agent/attention-registry";
 import type { AvatarImageDecoder } from "./agent/avatar-file";
 import { backgroundModel, withBackgroundEffort } from "./agent/background-model";
@@ -3143,6 +3144,34 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
         ),
       );
   }).bind(this);
+
+  /** ManaBot (src/main/mana): a card OpenBot posts itself in an agent's main chat; null when the agent has no chat. */
+  postServerCard(
+    agentId: string,
+    key: string,
+    block: SurfacedUiBlock,
+    respond: (result: unknown) => void,
+  ): string | null {
+    const publicThreadId = this.#store.get(agentId)?.threadId;
+    if (!publicThreadId) return null;
+    return this.#attention.surfaceServerUiBlock({ agentId, publicThreadId, key, block, respond });
+  }
+
+  /** ManaBot: close a card from postServerCard that no longer waits. */
+  closeServerCard(key: string, outcome: string): boolean {
+    return this.#attention.closeServerUiBlock(key, outcome);
+  }
+
+  /** ManaBot: run one of an agent's routines with an event, like a local script does, without the script limits. */
+  runRoutineForServer(input: TestRoutineInput & { payload: string }): Effect.Effect<RoutineRun, AgentLifecycleFailed> {
+    return this.#routines
+      .runWithPayload({ ...input, source: "script" })
+      .pipe(
+        Effect.mapError(
+          (failure) => new AgentLifecycleFailed({ operation: "run routine for server", cause: failure.cause }),
+        ),
+      );
+  }
 
   automationRunCommand(input: TestRoutineInput): string {
     this.#requireAutomationAllowed(input.agentId);

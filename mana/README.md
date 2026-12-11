@@ -54,10 +54,30 @@ Kept as small as possible, so that upstream releases merge without conflicts:
 
 - `src/main/mana-edition.ts` and one call in `src/main/application-services.ts`: at start, download the
   runtime (Pi or OpenCode) of each saved custom endpoint, so a seeded endpoint works with no click.
+- `src/main/mana/` (new files), `surfaceServerUiBlock`/`closeServerUiBlock` in `src/backend/agent/attention-registry.ts`,
+  three small methods in `src/backend/agent-service.ts` and one call in `src/main/application-services.ts`: the Mana
+  Studio bridge below.
 - `src/backend/pi-mcp.ts`: Pi's MCP extension inlines header and env values instead of leaving them in
   `OPENBOT_PI_MCP_VALUE_*` variables, which every command an agent ran inherited (bridge tokens included).
   Drop this change once upstream fixes it.
 - `.github/workflows/` is removed on this branch, so upstream CI does not run in the fork.
+
+## Mana Studio bridge (native cards and wake-ups)
+
+`src/main/mana/` runs inside the ManaBot server (only when `OPENBOT_MANA_GATEWAY_URL` is set and the hub key exists;
+`MANABOT_STUDIO_BRIDGE=off` turns it off). It watches Mana Studio in every account through the hub, with no agent or
+model in between:
+
+- **Permission cards** (Mana Terminal) and **Studio questions / decision pages** of a session an agent owns show as
+  OpenBot cards in that agent's chat (`postServerCard`, a small hook in `attention-registry.ts`). Only the server owner
+  or an admin can approve; the press goes straight to Mana (`mana/studio/bridge_remote.py answer-card|answer-ask`).
+  A card with no session (an agent's own Mana Terminal command) goes to the account's agent ("Mana: Nima", ...).
+  Sessions Nima runs himself in Studio are left alone.
+- **Wake-ups**: when an owned session finishes or needs a human, the owner's routine "Mana Studio events" (made on
+  first use, paused, never scheduled) runs with the event.
+- `mana/studio/bridge_remote.py` is bundled into the app and uploaded to `/workspace/.manabot-bridge/` in each account.
+- State and switches in `/workspace/manabot/mana-bridge/`: `mode` (`live`; anything else = shadow, only logs),
+  `PAUSED`, `state.json`, `bridge.log`. Tests: `src/main/mana/studio-bridge.test.ts`, `scripts/mana-server-cards-e2e.ts`.
 
 ## Staying up to date
 

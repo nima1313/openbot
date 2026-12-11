@@ -403,6 +403,7 @@ import {
   startWindowsShow,
   windowsOpenInBackground,
 } from "./main-window";
+import { startManaStudioBridge } from "./mana/start-studio-bridge";
 import { startSavedEndpointRuntimes } from "./mana-edition";
 import { DATA_SKILL_SLUG, ManagedSkillService, SKILL_CREATOR_SKILL_SLUG } from "./managed-skill-service";
 import {
@@ -2758,6 +2759,8 @@ export async function createApplicationServices({
     if (event.type === "agents-changed") Effect.runFork(automation.requestSync());
   });
   teardown.push(TEARDOWN_ORDER.automation, "the automation server", () => Effect.runPromise(automation.stop()));
+  const stopManaStudioBridge = startManaStudioBridge(service);
+  if (stopManaStudioBridge) teardown.push(TEARDOWN_ORDER.automation, "the Mana Studio bridge", stopManaStudioBridge);
   const stopHandoff = (agentId: string, deliveryId: string) => {
     const found = mailbox.getDelivery(deliveryId)?.delivery;
     if (

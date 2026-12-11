@@ -179,6 +179,7 @@ async def openai_chat(request, body, session):
             return web.json_response(data)
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
         await response.prepare(request)
+        request["sse"] = response
         usage = {}
         buffer = b""
         async for chunk in upstream.content.iter_any():
@@ -390,6 +391,7 @@ async def anthropic_chat(request, body, model, session):
                                       "usage": usage})
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
         await response.prepare(request)
+        request["sse"] = response
 
         async def send(delta, finish=None, usage=None):
             chunk = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model["id"],
@@ -472,6 +474,23 @@ async def anthropic_chat(request, body, model, session):
         return response
 
 
+async def end_stream_with_error(request, message, anthropic):
+    """The upstream broke after the stream started: end that same stream with an error event the client understands
+    (a second HTTP response on the same connection shows up as InvalidHTTPResponse in the agent)."""
+    response = request.get("sse")
+    try:
+        if anthropic:
+            ev = {"type": "error", "error": {"type": "overloaded_error", "message": message}}
+            await response.write(b"event: error\ndata: " + json.dumps(ev).encode() + b"\n\n")
+        else:
+            await response.write(b"data: " + json.dumps({"error": {"message": message, "type": "upstream_error"}}).encode()
+                                 + b"\n\ndata: [DONE]\n\n")
+        await response.write_eof()
+    except Exception:
+        pass
+    return response
+
+
 # ---------------- Anthropic Messages passthrough ----------------
 
 def anthropic_error(status, message, kind="invalid_request_error"):
@@ -519,6 +538,7 @@ async def messages(request):
                 return web.json_response(data)
             response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
             await response.prepare(request)
+            request["sse"] = response
             raw, buffer = {}, b""
             async for chunk in upstream.content.iter_any():
                 await response.write(chunk)
@@ -542,6 +562,8 @@ async def messages(request):
         raise
     except Exception as exc:
         stats.record(model_id, False, error=repr(exc))
+        if request.get("sse") is not None and request["sse"].prepared:
+            return await end_stream_with_error(request, f"The Mana model router broke off mid-answer: {exc!r}", True)
         return anthropic_error(502, f"The Mana model router failed: {exc}", "api_error")
 
 
@@ -566,6 +588,8 @@ async def chat(request):
         raise
     except Exception as exc:
         stats.record(model_id, False, error=repr(exc))
+        if request.get("sse") is not None and request["sse"].prepared:
+            return await end_stream_with_error(request, f"The Mana model router broke off mid-answer: {exc!r}", False)
         return error_response(502, f"The Mana model router failed: {exc}", "upstream_error")
 
 

@@ -14,7 +14,7 @@ export HOME=$B/home XDG_CACHE_HOME=$B/home/.cache BUN_INSTALL_CACHE_DIR=$B/cache
 export ELECTRON_SKIP_BINARY_DOWNLOAD=1 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 GIT_TERMINAL_PROMPT=0
 mkdir -p "$HOME" "$B/cache" "$B/tools"
 rm -f "$B/result.txt"
-G() { git -C "$B/src" -c user.name="ManaBot auto-update" -c user.email="manabot@users.noreply.github.com" "$@"; }
+G() { git -C "$B/src" -c core.hooksPath=/dev/null -c user.name="ManaBot auto-update" -c user.email="manabot@users.noreply.github.com" "$@"; }
 
 if [ "${1:-build}" = push ]; then
   python3 "$B/src/mana/sandbox/push-fork.py" "$B/src" "$BRANCH"

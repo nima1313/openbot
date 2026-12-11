@@ -15835,7 +15835,7 @@ All notable changes to OpenBot will be documented here. The project follows
 - The status page sends signed webhooks for new incidents, updates, maintenance and service check
   changes to the tools of the OpenBot team, with retries for 11 hours. Slack and Discord formats
   are available. The feed stays the public way to follow the page. (#2335)
-- `openbot-cli` runs a task on an agent from a terminal or a script and can wait for the answer. It also changes an agent's model, reasoning effort or provider account, and starts a new chat with an agent. It uses the Local scripts API, so only agents with **Local scripts** on can be used. When OpenBot restarts during a wait, the command continues the wait. See `docs/automation.md`. Thanks to @NatanPimentel.
+- `openbot-cli` runs a task on an agent from a terminal or a script and can wait for the answer. It also changes an agent's model, reasoning effort or provider account, and starts a new chat with an agent. It uses the Local scripts API, so only agents with **Local scripts** on can be used. When OpenBot restarts during a wait, the command continues the wait. See `docs/automation.md`.
 - The Local scripts API has three new routes: `GET /v1/agents/:agentId/deliveries/:deliveryId` gives the state of a sent message and the turn's answer, `POST /v1/agents/:agentId/settings` changes the model, reasoning effort, provider or provider account, and `POST /v1/agents/:agentId/context/clear` starts a new chat, the same as **New chat** in the agent's settings. A change that the agent's state or the listed models refuse answers `409` with the reason.
 
 ### Changed
@@ -16004,7 +16004,7 @@ All notable changes to OpenBot will be documented here. The project follows
 - GIF and AVIF attachments keep their image format when sent through ACP, Muse and Pi.
 - Keep quoted currency and text prefixes in spreadsheet number previews.
 - The Antigravity model picker shows each Gemini model one time, with its efforts in the Effort menu. The model and effort that you select now apply to the session. An agent saved on a Gemini model with an effort in its name keeps that model and effort.
-- A message that you send while Codex compacts the context now waits in the queue and runs after the compaction. Before, Codex refused it and the message failed. When a compaction takes too long, OpenBot now asks Codex to stop it before the queue continues. Thanks to @Johnny-xuan for the report and the first fix (#1766).
+- A message that you send while Codex compacts the context now waits in the queue and runs after the compaction. Before, Codex refused it and the message failed. When a compaction takes too long, OpenBot now asks Codex to stop it before the queue continues.
 
 ### Security
 
@@ -17503,7 +17503,7 @@ All notable changes to OpenBot will be documented here. The project follows
 
 ### Fixed
 
-- Search now finds a phrase that a line break splits in a message, in the chat and in global search. The chat search also highlights it. Thanks to @aniruddhaadak80 for the first fix in #1174.
+- Search now finds a phrase that a line break splits in a message, in the chat and in global search. The chat search also highlights it.
 - With Grok, an MCP server from `~/.claude.json`, `~/.cursor/mcp.json` or `.mcp.json` that needs
   an OAuth sign-in no longer shows a "Provider error". Before, Grok's `worker quit with fatal …
   AuthRequired` line showed as an error, but the chat worked without that server.

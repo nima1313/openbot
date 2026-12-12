@@ -27,6 +27,7 @@ HOST = os.environ.get("HUB_HOST", "127.0.0.1")
 GW_BASE_PORT = int(os.environ.get("HUB_GATEWAY_BASE_PORT", "8800"))
 PYTHON = os.environ.get("HUB_PYTHON", sys.executable)
 ORDER_TTL = 24 * 3600
+BATCH_BYTES = 48_000      # max order args per answer to a helper (always at least one order)
 REDELIVER = 75             # seconds; longer than one helper long-poll round trip
 MIN_ORDER_HELPER = os.environ.get("HUB_MIN_ORDER_HELPER", "1.0.3")   # older helpers sync but get no orders
 
@@ -249,20 +250,34 @@ async def helper_sync(request):
 ORDER_EVENTS = {}  # account -> asyncio.Event
 
 
+POLL_GEN = {}                       # account -> generation of its newest long-poll
+
+
 def order_event(acct):
     return ORDER_EVENTS.setdefault(acct, asyncio.Event())
 
 
 async def helper_orders(request):
-    """Long-poll: returns queued orders (marks them taken), waiting up to ?wait= seconds (max 50)."""
+    """Long-poll: returns queued orders (marks them taken), waiting up to ?wait= seconds (max 85; the door holds 90).
+    ?ack=1,2,3 confirms orders from earlier answers as started (instead of one /started call per order)."""
     acct = helper_account(request)
-    wait = min(float(request.query.get("wait", "25")), 50)
+    wait = min(float(request.query.get("wait", "25")), 85)
+    acks = [int(x) for x in request.query.get("ack", "").split(",") if x.strip().isdigit()][:100]
+    if acks:
+        with db() as c:
+            c.executemany("UPDATE orders SET status='running' WHERE id=? AND account=? AND status='taken'",
+                          [(i, acct) for i in acks])
     deadline = time.time() + wait
     if vtuple(request.headers.get("X-Helper-Version", "0")) < vtuple(MIN_ORDER_HELPER):
         # an outdated copy (e.g. one bundled in an older Studio) next to a current helper: it may sync, not run orders
         await asyncio.sleep(wait)
         return web.json_response({"orders": [], "note": f"helper too old for orders (need {MIN_ORDER_HELPER})"})
+    gen = POLL_GEN[acct] = POLL_GEN.get(acct, 0) + 1
+    order_event(acct).set()             # wake an older poll of this account: it sees the new generation and leaves
+    await asyncio.sleep(0)
     while True:
+        if POLL_GEN.get(acct) != gen:
+            return web.json_response({"orders": [], "note": "replaced by a newer poll"})
         ev = order_event(acct)
         ev.clear()                      # before the check, so an order queued meanwhile still wakes us
         with db() as c:
@@ -273,6 +288,15 @@ async def helper_orders(request):
             rows = c.execute("SELECT id, kind, args FROM orders WHERE account=? AND (status='queued' OR "
                              "(status='taken' AND taken < ?)) ORDER BY id LIMIT 10",
                              (acct, now() - REDELIVER)).fetchall()
+            # Keep one answer small: through the door (Cloudflare) a batch of several large orders (e.g. ten 30 KB
+            # file writes) never reached the helper, was redelivered forever and blocked every later order.
+            budget, kept = BATCH_BYTES, []
+            for r in rows:
+                if kept and budget - len(r["args"] or "") < 0:
+                    break
+                budget -= len(r["args"] or "")
+                kept.append(r)
+            rows = kept
             for r in rows:
                 c.execute("UPDATE orders SET status='taken', taken=? WHERE id=?", (now(), r["id"]))
         if rows:
@@ -489,12 +513,14 @@ async def health(request):
 
 DOOR = os.environ.get("HUB_DOOR_URL", "").rstrip("/")          # e.g. https://manahub-door.<sub>.workers.dev
 DOOR_KEY = os.environ.get("HUB_DOOR_KEY") or os.environ.get("HUB_MANA_RELAY_KEY", "")
+DOOR_WS = os.environ.get("HUB_DOOR_WS", "1") != "0"      # 0 = old long-poll pull/push only (the switch back)
+WS_CHUNK, WS_PING = 256 * 1024, 15
 
 
 async def door_client(app):
     """Long-polls the door for helper requests, answers them from this hub's own API. Outbound HTTPS only."""
     import base64
-    from aiohttp import ClientSession, ClientTimeout
+    from aiohttp import ClientSession, ClientTimeout, WSMsgType
     if not DOOR:
         yield
         return
@@ -512,11 +538,11 @@ async def door_client(app):
             except Exception:
                 await asyncio.sleep(1 + attempt)
 
-    async def answer(s, item):
+    async def answer(s, item, send):
         if item["id"] in busy:
             return
         if item["id"] in done:
-            return await push(s, done[item["id"]])
+            return await send(done[item["id"]])
         busy.add(item["id"])
         try:
             body = base64.b64decode(item.get("body") or "")
@@ -531,26 +557,95 @@ async def door_client(app):
         done[item["id"]] = out
         while len(done) > 200:
             done.pop(next(iter(done)))
-        await push(s, out)
+        await send(out)
+
+    async def pull_once(s):
+        async with s.post(DOOR + "/door/pull", headers=hdr, timeout=ClientTimeout(total=40)) as r:
+            if r.status != 200:
+                raise RuntimeError(f"door said {r.status}: {(await r.text())[:200]}")
+            items = await r.json()
+        for item in items:
+            asyncio.create_task(answer(s, item, lambda out: push(s, out)))
+
+    async def ws_session(s):
+        """One WebSocket to the door: items come down, answers go up. Cloudflare bills 20 incoming messages as one
+        request (and pings not at all), instead of one request per pull and per push."""
+        url = DOOR.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/door/ws"
+        # aiohttp does not apply HTTPS_PROXY to WebSockets by itself; a direct link stalls on large frames here
+        proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or None
+        async with s.ws_connect(url, headers=hdr, timeout=20, autoping=False, max_msg_size=0, proxy=proxy) as ws:
+            print("door: websocket open", file=sys.stderr, flush=True)
+            alive, parts = [time.time()], {}
+
+            async def send(out):
+                if ws.closed:
+                    return                  # the door sends the item again on the next connection; done[] answers it
+                text = json.dumps(out)
+                if len(text) <= WS_CHUNK:
+                    return await ws.send_str(text)
+                n = -(-len(text) // WS_CHUNK)
+                for i in range(n):
+                    await ws.send_str(json.dumps({"chunk": out["id"], "i": i, "n": n,
+                                                  "d": text[i * WS_CHUNK:(i + 1) * WS_CHUNK]}))
+
+            async def pinger():
+                while not ws.closed:
+                    await asyncio.sleep(WS_PING)
+                    if time.time() - alive[0] > 3 * WS_PING:      # filtered networks drop idle links silently
+                        print("door: websocket silent, reconnecting", file=sys.stderr, flush=True)
+                        await ws.close()
+                        return
+                    await ws.send_str("ping")                     # the door auto-answers "pong" (not billed)
+
+            pt = asyncio.create_task(pinger())
+            try:
+                async for msg in ws:
+                    if msg.type != WSMsgType.TEXT:
+                        if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                            break
+                        continue
+                    alive[0] = time.time()
+                    if msg.data == "pong":
+                        continue
+                    item = json.loads(msg.data)
+                    if "chunk" in item:
+                        cid = item["chunk"]
+                        p = parts.setdefault(cid, {})
+                        p[item["i"]] = item["d"]
+                        if len(p) < item["n"]:
+                            continue
+                        item = json.loads("".join(p[i] for i in range(item["n"])))
+                        parts.pop(cid, None)
+                    asyncio.create_task(answer(s, item, send))
+            finally:
+                pt.cancel()
 
     async def loop():
         # A fresh connection per call: on filtered networks idle keep-alive connections die silently and a request
-        # sent on one hangs until its timeout.
+        # sent on one hangs until its timeout. The WebSocket is kept alive by pings and replaced when it goes quiet.
         from aiohttp import TCPConnector
         async with ClientSession(trust_env=True, connector=TCPConnector(force_close=True)) as s:
             while True:
-                try:
-                    async with s.post(DOOR + "/door/pull", headers=hdr, timeout=ClientTimeout(total=25)) as r:
-                        if r.status != 200:
-                            raise RuntimeError(f"door said {r.status}: {(await r.text())[:200]}")
-                        items = await r.json()
-                    for item in items:
-                        asyncio.create_task(answer(s, item))
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    print("door:", exc, file=sys.stderr, flush=True)
-                    await asyncio.sleep(3)
+                t0 = time.time()
+                if DOOR_WS:
+                    try:
+                        await ws_session(s)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        print("door websocket:", str(exc)[:200], file=sys.stderr, flush=True)
+                    if time.time() - t0 > 60:
+                        continue                                  # it worked for a while: reconnect at once
+                # no WebSocket (or it keeps failing): long-poll for two minutes, then try it again
+                until = time.time() + (120 if DOOR_WS else 10 ** 9)
+                while time.time() < until:
+                    try:
+                        await pull_once(s)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        print("door:", exc, file=sys.stderr, flush=True)
+                        await asyncio.sleep(3)
 
     task = asyncio.create_task(loop())
     yield

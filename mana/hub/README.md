@@ -22,6 +22,15 @@ hosts Mana, refuses it, and Cloudflare Tunnels drop there), two Cloudflare Worke
   long-polls the door and answers (`HUB_DOOR_URL`). Unanswered items are resent; the hub skips duplicates.
 - Connections are never reused there (`MANABOT_FRESH_CONNECTIONS=1`): idle keep-alive connections die silently.
 Typical latency: an order about 1 s, a short model call 1 to 3 s. Responses are buffered, not streamed, through the door.
+- Requests (12 Dec 2026): the free Workers plan allows 100k a day, and on 11 Dec the door ran out. Now the hub keeps one
+  WebSocket to the door (`/door/ws`, `HUB_DOOR_WS=0` = old pull/push) and helpers 1.1.0 keep one too
+  (`/hub/api/helper/ws`, `MANA_HUB_WS=0` = plain HTTP); Cloudflare bills 20 incoming WebSocket messages as one request
+  and answers pings itself. Helpers long-poll orders for 80 s (the door holds 90), confirm started orders on the next
+  poll (`?ack=`), and push Studio session changes every 15 s; a new poll ends an older one of the same account.
+  Both sides fall back to the old HTTP path by themselves. The hub's WebSocket must use `HTTPS_PROXY` explicitly
+  (aiohttp ignores it for WebSockets; a direct link stalls on large frames on this network).
+- Deploying `door.js`: a busy Durable Object keeps its old code for a few minutes after an upload; change `DOOR_NAME`
+  to force a fresh instance at once (the hub must reconnect: restart it).
 
 ## Install on the hub server
 1. `sudo mana/hub/install-hub.sh` (Python 3.10+, systemd). Settings: `/opt/manahub/env`

@@ -21,7 +21,7 @@ What it does (all outbound HTTPS to the hub; nothing listens):
                Mana data paths must be inside this account (start with its uid). No delete order exists.
 Uses only the sandbox libraries in /opt/sandbox_libs and requests.
 """
-import argparse, hashlib, json, os, subprocess, sys, threading, time, traceback
+import argparse, base64, hashlib, json, os, subprocess, sys, threading, time, traceback
 from pathlib import Path
 
 for p in ("/opt/sandbox_libs", "/workspace"):
@@ -29,14 +29,14 @@ for p in ("/opt/sandbox_libs", "/workspace"):
         sys.path.append(p)
 import requests
 
-VERSION = "1.0.3"
+VERSION = "1.1.1"
 HOME = Path(os.environ.get("MANA_HUB_HOME", "/workspace/.mana-hub"))
 CONFIG = HOME / "config.json"
 STATE = HOME / "state.json"
 STUDIO = Path(os.environ.get("MANA_STUDIO_HOME", "/workspace/mana-studio"))
 TTL = 30 * 86400
 RENEW_DAYS = 10
-SYNC_EVERY = 5
+SYNC_EVERY = 15             # 1.0.4: was 5; every hub call costs a Cloudflare request on the door route
 FULL_SYNC_EVERY = 600
 MAX_OUT = 200_000
 SESSION_FIELDS = ("title", "status", "summary", "receipt", "todos", "group", "folder", "dir", "model", "effort",
@@ -64,18 +64,131 @@ def save(path, obj, mode=0o600):
     tmp.replace(path)
 
 
+class WsLink:
+    """1.1.0: one WebSocket to the hub's Cloudflare door (<hub>/api/helper/ws) that carries every hub call: requests go up
+    as {rid, method, path, body}, answers come back by rid. Cloudflare bills 20 incoming messages as one request and
+    answers protocol pings itself, instead of one request per HTTP call. Any trouble: the caller falls back to HTTP and
+    the link is retried after a pause."""
+    CHUNK = 256 * 1024
+
+    def __init__(self, base, headers):
+        self.url = base.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/api/helper/ws"
+        self.headers = headers
+        self.ws, self.lock, self.pending, self.parts, self.down_until = None, threading.Lock(), {}, {}, 0.0
+
+    def _open(self):
+        from websockets.sync.client import connect
+        ws = connect(self.url, additional_headers=self.headers, open_timeout=20, ping_interval=20, ping_timeout=40,
+                     max_size=None, close_timeout=5)
+        threading.Thread(target=self._reader, args=(ws,), daemon=True).start()
+        log("hub link: websocket open")
+        return ws
+
+    def _reader(self, ws):
+        try:
+            for msg in ws:
+                m = json.loads(msg)
+                if "chunk" in m:
+                    p = self.parts.setdefault(m["chunk"], {})
+                    p[m["i"]] = m["d"]
+                    if len(p) < m["n"]:
+                        continue
+                    m = json.loads("".join(p[i] for i in range(m["n"])))
+                    self.parts.pop(m.get("rid"), None)
+                slot = self.pending.get(m.get("rid"))
+                if slot:
+                    slot[1] = m
+                    slot[0].set()
+        except Exception as exc:
+            log("hub link closed:", str(exc)[:120])
+        finally:
+            self._drop(ws)
+
+    def _drop(self, ws, pause=0):
+        with self.lock:
+            if self.ws is ws:
+                self.ws = None
+                self.down_until = max(self.down_until, time.time() + pause)
+        try:
+            ws.close()
+        except Exception:
+            pass
+        for slot in list(self.pending.values()):
+            if slot[2] is ws:
+                slot[0].set()                   # its waiting callers see no answer and fall back to HTTP
+
+    def call(self, method, path, body, timeout):
+        """(status, parsed JSON) over the WebSocket; raises when the link cannot carry this call."""
+        with self.lock:
+            if self.ws is None:
+                if time.time() < self.down_until:
+                    raise ConnectionError("hub link paused")
+                try:
+                    self.ws = self._open()
+                except Exception as exc:
+                    self.down_until = time.time() + 300
+                    raise ConnectionError(f"hub link: {str(exc)[:120]}")
+            ws = self.ws
+        rid = os.urandom(8).hex()
+        slot = self.pending[rid] = [threading.Event(), None, ws]
+        data = base64.b64encode(json.dumps(body).encode()).decode() if body is not None else ""
+        text = json.dumps({"rid": rid, "method": method, "path": path, "body": data})
+        try:
+            with self.lock:
+                if len(text) <= self.CHUNK:
+                    ws.send(text)
+                else:
+                    n = -(-len(text) // self.CHUNK)
+                    for i in range(n):
+                        ws.send(json.dumps({"chunk": rid, "i": i, "n": n, "d": text[i * self.CHUNK:(i + 1) * self.CHUNK]}))
+            if not slot[0].wait(timeout) or slot[1] is None:
+                self._drop(ws, 60)              # silent or closed: give HTTP this call, try the link again later
+                raise ConnectionError("hub link: no answer")
+        finally:
+            self.pending.pop(rid, None)
+        m = slot[1]
+        raw = base64.b64decode(m.get("body") or "")
+        try:
+            data = json.loads(raw) if raw else {}
+        except ValueError:                      # e.g. the door's plain-text "hub error" while the hub restarts
+            data = {"error": raw[:200].decode(errors="replace")}
+        return m.get("status", 502), data
+
+
 class Hub:
     def __init__(self, cfg):
         self.base = cfg["hub"].rstrip("/")
         self.s = requests.Session()
         self.s.headers.update({"Authorization": "Bearer " + cfg["token"], "X-Helper-Version": VERSION})
+        # the WebSocket only helps on the Cloudflare door (each HTTP call costs a request there); MANA_HUB_WS=0 = off
+        self.link = (WsLink(self.base, dict(self.s.headers))
+                     if os.environ.get("MANA_HUB_WS", "1") != "0" and self.base.startswith("https://") else None)
+
+    def _via_link(self, method, path, body, timeout):
+        if not self.link:
+            return None
+        try:
+            status, data = self.link.call(method, path, body, timeout)
+        except ConnectionError:
+            return None
+        if status in (502, 503, 504) and isinstance(data, dict) and "error" in data:
+            return None                         # the door's own trouble (hub offline, no answer): let HTTP try
+        if status >= 400:
+            raise RuntimeError(f"hub said {status}: {str(data)[:200]}")
+        return data
 
     def post(self, path, body, timeout=60):
+        data = self._via_link("POST", path, body, timeout)
+        if data is not None:
+            return data
         r = self.s.post(self.base + path, json=body, timeout=timeout)
         r.raise_for_status()
         return r.json()
 
     def get(self, path, timeout=60):
+        data = self._via_link("GET", path, None, timeout)
+        if data is not None:
+            return data
         r = self.s.get(self.base + path, timeout=timeout)
         r.raise_for_status()
         return r.json()
@@ -289,18 +402,21 @@ def order_worker(hub, order):
 
 def orders_loop(hub, stop):
     # The hub redelivers an order whose delivery looked lost; skip ids already run (kept across restarts).
+    # 1.0.4: waits up to 80 s (the door holds 90) and confirms started orders on the next poll (?ack=) instead of
+    # one /started call each, so an idle helper costs one door request per 80 s.
     seen = load(HOME / "orders-seen.json", [])
+    ack = []
     while not stop.is_set():
         try:
-            for o in hub.get("/api/helper/orders?wait=25", timeout=60).get("orders", []):
+            q = "/api/helper/orders?wait=80" + ("&ack=" + ",".join(map(str, ack)) if ack else "")
+            got = hub.get(q, timeout=120).get("orders", [])
+            ack = []
+            for o in got:
                 if o["id"] in seen:
                     continue
                 seen = (seen + [o["id"]])[-500:]
                 save(HOME / "orders-seen.json", seen)
-                try:
-                    hub.post(f"/api/helper/orders/{o['id']}/started", {}, timeout=30)   # never redelivered now
-                except Exception as exc:
-                    log("order", o["id"], "start not confirmed:", str(exc)[:100])
+                ack.append(o["id"])
                 log("order", o["id"], o["kind"])
                 threading.Thread(target=order_worker, args=(hub, o), daemon=True).start()
         except Exception as exc:

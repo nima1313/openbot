@@ -81,6 +81,53 @@ describe("mana_studio tool", () => {
     expect(legacy.sabcdefgh1234).toBe("sajad");
   });
 
+  it("starts the cloud twin by default, the laptop project only on request, with the standing approvals", async () => {
+    const t = setup({
+      projects: (account) => ({
+        device: account === "nima" ? "nima" : "sajad-HP",
+        projects: [
+          {
+            slug: "trace",
+            name: "trace",
+            dir: "/data/projects/trace",
+            machine: account === "nima" ? "nima" : "nima-laptop",
+          },
+          { slug: "trace-cloud", name: "trace", dir: "/cloud/trace", machine: "cloud" },
+          { slug: "tosanbroker", name: "tosanBroker", dir: "/data/projects/tosanBroker", machine: "nima" },
+          { slug: "tosanbroker-cloud", name: "tosanBroker", dir: "/cloud/tosanBroker", machine: "cloud" },
+          { slug: "dayiomid", name: "DayiOmid", dir: "/data/projects/DayiOmid", machine: "nima" },
+          { slug: "azin-cloud", name: "Azin", dir: "/cloud/azin-crm", machine: "cloud" },
+        ],
+      }),
+    });
+    writeFileSync(
+      join(t.home, "home/OpenBot/Shared/studio/projects.json"),
+      JSON.stringify({ DayiOmid: { what: "Azin CRM", cloud: "azin-cloud" } }),
+    );
+    const start = async (project: string, extra: Partial<ManaStudioArgs> = {}) => {
+      t.calls.length = 0;
+      const res = await t.call("A", {
+        action: "start",
+        project,
+        title: "T",
+        text: "Brief.",
+        account: "nima",
+        ...extra,
+      });
+      return { res, args: t.calls.find((c) => c.command === "start")?.args };
+    };
+    const trace = await start("trace");
+    expect(trace.res).toMatchObject({ ok: true, project: "trace-cloud", machine: "cloud" });
+    expect(String(trace.args?.brief)).toMatch(/^Brief\.\n\nStanding approvals are in Shared\/approval-policy\.md/u);
+    expect((await start("tosanBroker")).args?.project).toBe("tosanbroker-cloud");
+    expect((await start("DayiOmid")).args?.project).toBe("azin-cloud");
+    expect((await start("trace", { machine: "laptop" })).args?.project).toBe("trace");
+    expect((await start("tosanBroker", { machine: "laptop" })).res.error).toMatch(/ambiguous/u);
+    expect((await start("trace", { account: "sajad" })).args?.project).toBe("trace-cloud");
+    const own = await start("trace", { text: "Brief. Rules: Shared/approval-policy.md." });
+    expect(own.args?.brief).toBe("Brief. Rules: Shared/approval-policy.md.");
+  });
+
   it("only the starter may send or stop; a linked agent may read status", async () => {
     const t = setup();
     await t.call("Trace Engineer", { action: "start", project: "trace", title: "T", text: "B", account: "nima" });

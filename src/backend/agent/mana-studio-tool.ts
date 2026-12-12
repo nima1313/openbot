@@ -27,6 +27,12 @@ export const manaStudioToolSchema = z.object({
     .enum(MANA_ACCOUNT_CHOICES)
     .optional()
     .describe("start, move: Mana account. Default: the one with the most credits."),
+  machine: z
+    .enum(["cloud", "laptop"])
+    .optional()
+    .describe(
+      "start: default cloud (a laptop project with a cloud twin runs as the twin). laptop only for Bluetooth or Nima's own local files.",
+    ),
   last: z.number().int().min(1).max(10).optional().describe("status: how many recent messages, default 3."),
   dryRun: z.boolean().optional().describe("move: only check, do not move."),
 });
@@ -40,7 +46,9 @@ export const MANA_STUDIO_TOOL_DEFINITIONS = [
       "projects lists the projects; start creates a session (project, title, text = full brief) in the Mana account with",
       "the most credits; send, status, stop act on a session you started; list shows yours; link watches a session you",
       "did not start (its questions reach Nima as cards in your chat); move continues one of yours in another account",
-      "(dryRun first, only between turns). After start or send, end your turn: OpenBot wakes you through your routine",
+      "(dryRun first, only between turns). Sessions run on the cloud box by default; machine laptop only when the work",
+      "needs Nima's laptop (Bluetooth, his local files). Briefs get the standing approvals (Shared/approval-policy.md).",
+      "After start or send, end your turn: OpenBot wakes you through your routine",
       "'Mana Studio events' when the session finishes or needs Nima. Never poll or sleep. Questions and permission cards",
       "of your sessions show as cards in your chat for Nima: never answer them yourself.",
     ].join(" "),

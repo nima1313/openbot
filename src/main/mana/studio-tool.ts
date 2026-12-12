@@ -10,11 +10,21 @@ import { MANA_ACCOUNTS, type ManaAccount, type StudioBridge } from "./studio-bri
  * - start runs in the Mana account with the most credits (the model gateway's order; Nima's rule), with the project
  *   matched by name and machine in that account, and the message shown under the calling agent's own name;
  * - send, stop and move only for the agent that started the session; status also for agents that link to it;
- * - a rolling 24 h query budget per agent (home/OpenBot/Shared/studio/budgets.json, default 300).
+ * - a rolling 24 h query budget per agent (home/OpenBot/Shared/studio/budgets.json, default 300);
+ * - cloud by default (Nima, 12 Dec 2026): a laptop project with a cloud twin (`<slug>-cloud`, or `cloud` in
+ *   Shared/studio/projects.json) starts as the twin unless the agent asks for machine "laptop";
+ * - every brief carries the standing approvals (Shared/approval-policy.md), so sessions do not ask for them.
  */
 
 const CAPTAIN_MODEL = "anthropic/claude-opus-5-5";
 const MOVE_WAIT_MS = 200_000;
+export const STANDING_APPROVALS = [
+  "Standing approvals are in Shared/approval-policy.md (Nima, 12 Dec 2026). Do not ask for anything it allows.",
+  "Decide and record the assumption. Allowed without asking: commit, push to a branch that does not deploy, open PRs,",
+  "merge PRs that do not deploy, run tests, builds and read-only checks, delete your own finished worktrees and merged",
+  "branches. Ask only before a deploy (or a merge or push that deploys), root, secrets, spending, deleting other",
+  "people's data, or messaging real people.",
+].join(" ");
 
 const projectSchema = z.object({
   slug: z.string(),
@@ -54,6 +64,7 @@ const gatewayAccountsSchema = z.looseObject({
 const creditsSchema = z.looseObject({ order: z.array(z.string()).optional() });
 const budgetsSchema = z.record(z.string(), z.union([z.number(), z.string()]));
 const groupsSchema = z.record(z.string(), z.string());
+const notesSchema = z.record(z.string(), z.looseObject({ cloud: z.string().optional() }));
 
 const fail = (error: string, extra: Record<string, string> = {}): ManaStudioResult => ({ ok: false, error, ...extra });
 
@@ -101,7 +112,7 @@ export class StudioTool {
       case "projects":
         return this.#projects();
       case "start":
-        return this.#start(me, args.project, args.title, args.text, args.model, args.account);
+        return this.#start(me, args.project, args.title, args.text, args.model, args.account, args.machine);
       case "list":
         return this.#list(me);
     }
@@ -186,7 +197,7 @@ export class StudioTool {
     return "nima";
   }
 
-  #resolve(projects: Project[], wanted: string): Project | string {
+  #resolve(projects: Project[], wanted: string, laptop = false): Project | string {
     const exact = projects.find((project) => project.slug === wanted);
     if (exact) return exact;
     for (const match of [
@@ -196,10 +207,28 @@ export class StudioTool {
     ]) {
       const hits = projects.filter(match);
       if (hits.length === 1 && hits[0]) return hits[0];
+      // A name shared by a laptop project and its cloud twin: the cloud one, unless the agent asked for the laptop.
+      const clouds = hits.filter((hit) => machineClass(hit.machine) === "cloud");
+      if (!laptop && hits.length > 1 && clouds.length === 1 && clouds[0]) return clouds[0];
       if (hits.length > 1)
         return `Project ${wanted} is ambiguous. Use a slug: ${hits.map((hit) => `${hit.slug} (machine ${hit.machine ?? "own"})`).join(", ")}`;
     }
     return `Unknown project ${wanted}. Slugs: ${projects.map((project) => project.slug).join(", ")}`;
+  }
+
+  /** The cloud project that stands in for a laptop project: `cloud` in projects.json, else `<slug>-cloud`. */
+  #cloudTwin(projects: Project[], found: Project, device: string | null | undefined): Project | null {
+    if (machineClass(found.machine ?? device) === "cloud") return null;
+    let named: string | undefined;
+    try {
+      const notes = notesSchema.parse(JSON.parse(readFileSync(join(this.#studioDir(), "projects.json"), "utf8")));
+      named = notes[found.name]?.cloud ?? notes[found.slug]?.cloud;
+    } catch {}
+    for (const slug of [named, `${found.slug}-cloud`]) {
+      const twin = projects.find((project) => project.slug === slug && machineClass(project.machine) === "cloud");
+      if (twin) return twin;
+    }
+    return null;
   }
 
   async #start(
@@ -209,14 +238,17 @@ export class StudioTool {
     brief: string | undefined,
     model: string | undefined,
     choice: string | undefined,
+    machine: "cloud" | "laptop" | undefined,
   ): Promise<ManaStudioResult> {
     if (!project || !title || !brief) return fail("start needs project, title and text (the full brief).");
+    const laptop = machine === "laptop";
     const over = await this.#overBudget(me);
     if (over) return over;
     const account = choice && isAccount(choice) ? choice : await this.richest();
     const nima = await this.#projectList("nima");
-    const found = this.#resolve(nima.projects, project);
-    if (typeof found === "string") return fail(found);
+    const resolved = this.#resolve(nima.projects, project, laptop);
+    if (typeof resolved === "string") return fail(resolved);
+    const found = (!laptop && this.#cloudTwin(nima.projects, resolved, nima.device)) || resolved;
     let slug = found.slug;
     if (account !== "nima") {
       // A project with no machine runs on that Studio's own machine (Sajad's laptop in Sajad's account).
@@ -243,7 +275,7 @@ export class StudioTool {
         agent: me.name,
         project: slug,
         title,
-        brief,
+        brief: brief.includes("approval-policy.md") ? brief : `${brief}\n\n${STANDING_APPROVALS}`,
         model: model ?? CAPTAIN_MODEL,
         group,
       }),
@@ -261,7 +293,7 @@ export class StudioTool {
         };
       });
     }
-    return { ...started, account };
+    return { ...started, account, project: found.slug, machine: found.machine ?? nima.device ?? "own" };
   }
 
   #list(me: { id: string; name: string }): ManaStudioResult {

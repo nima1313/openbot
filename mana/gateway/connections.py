@@ -23,6 +23,11 @@ SERVICES = {
         "headers": {"authorization": "Bearer ${secrets.SONIOX_API_KEY}"},
         "about": "Soniox REST API (speech to text, TTS, files) with Nima's saved key.",
     },
+    "soniox-tts": {
+        "url": "https://tts-rt.soniox.com",
+        "headers": {"authorization": "Bearer ${secrets.SONIOX_API_KEY}"},
+        "about": "Soniox text to speech (REST POST /tts) with Nima's saved Soniox key. The realtime WebSocket is not proxied.",
+    },
     "typesafe": {
         "url": "https://api.typesafe.ai",
         "headers": {"authorization": "Bearer ${secrets.TYPESAFE_API_KEY}"},

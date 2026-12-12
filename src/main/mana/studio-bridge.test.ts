@@ -10,11 +10,12 @@ const AGENTS = [
   { id: "a-sajad", name: "Mana: Sajad" },
 ];
 
-function setup(mode: "live" | "shadow" | null, routing: Record<string, string> = {}) {
+function setup(mode: "live" | "shadow" | null, routing: Record<string, string> = {}, state?: object) {
   const home = mkdtempSync(join(tmpdir(), "mana-bridge-"));
   mkdirSync(join(home, "mana-bridge"), { recursive: true });
   mkdirSync(join(home, "home/OpenBot/Shared/studio"), { recursive: true });
   if (mode) writeFileSync(join(home, "mana-bridge/mode"), mode);
+  if (state) writeFileSync(join(home, "mana-bridge/state.json"), JSON.stringify(state));
   writeFileSync(join(home, "home/OpenBot/Shared/studio/session-accounts.json"), JSON.stringify(routing));
   const posted: { agentId: string; key: string; card: ServerCard; respond: (r: unknown) => void }[] = [];
   const closed: { key: string; outcome: string }[] = [];
@@ -157,5 +158,86 @@ describe("Mana Studio bridge", () => {
     await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("blocked") } }));
     expect(t.woken).toHaveLength(1);
     expect(t.woken[0]?.payload).toMatchObject({ event: "needs-attention", why: ["status blocked"] });
+  });
+
+  it("wakes once when a turn ends in review with a receipt, even while its CI job still runs (12 Dec smxke2m2jam7k)", async () => {
+    const t = setup("live", { s1: "sajad" });
+    const owners = { s1: ["Trace Engineer"] };
+    const base = t.now();
+    type Work = { state: string; active: number; agents: number; jobs: number };
+    const s = (
+      status: string,
+      updatedAt: number,
+      work: Work,
+      summary = "PRs #80/#81 open, CI running",
+      receipt = "pr",
+    ) => ({
+      status,
+      updatedAt: base + updatedAt,
+      createdAt: base,
+      summary,
+      receipt,
+      work,
+    });
+    const turn = { state: "running", active: 1, agents: 1, jobs: 0 };
+    const ciOnly = { state: "running", active: 1, agents: 0, jobs: 1 };
+    const quiet = { state: "complete", active: 0, agents: 0, jobs: 0 };
+    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("working", 10_000, turn, "", "") } }));
+    // receipt and "review" written mid-turn: not finished yet
+    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("review", 20_000, turn) } }));
+    expect(t.woken).toHaveLength(0);
+    // the turn ends; only the CI watcher job runs: finished, once
+    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("review", 30_000, ciOnly) } }));
+    expect(t.woken.map((w) => w.payload.event)).toEqual(["finished"]);
+    // later writes with nothing new (job updates, review -> idle, job done): no more wakes
+    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("review", 31_000, ciOnly) } }));
+    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("idle", 32_000, ciOnly) } }));
+    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("idle", 40_000, quiet) } }));
+    expect(t.woken).toHaveLength(1);
+    // a new turn with a new result: one more wake
+    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("working", 50_000, turn) } }));
+    await t.bridge.handle(
+      "sajad",
+      snap({ owners, sessions: { s1: s("idle", 60_000, quiet, "#80 merged, CI green") } }),
+    );
+    await t.bridge.handle(
+      "sajad",
+      snap({ owners, sessions: { s1: s("idle", 61_000, quiet, "#80 merged, CI green") } }),
+    );
+    expect(t.woken.map((w) => w.payload.summary)).toEqual(["PRs #80/#81 open, CI running", "#80 merged, CI green"]);
+  });
+
+  it("wakes needs-attention once per reason and summary, not on every write (12 Dec smxk6kgdxtwde)", async () => {
+    const t = setup("live");
+    const owners = { s1: ["Trace Engineer"] };
+    const s = (updatedAt: number, summary: string) => ({
+      status: "needs-you",
+      updatedAt,
+      createdAt: 1,
+      summary,
+      work: { state: "complete", active: 0, agents: 0, jobs: 0 },
+    });
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: { ...s(5_000, "x"), status: "working" } } }));
+    for (const at of [10_000, 11_000, 12_000, 13_000, 14_000])
+      await t.bridge.handle("nima", snap({ owners, sessions: { s1: s(at, "needs the DigiPay takes") } }));
+    expect(t.woken).toHaveLength(1);
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s(20_000, "needs a deploy yes") } }));
+    expect(t.woken.map((w) => w.payload.event)).toEqual(["needs-attention", "needs-attention"]);
+  });
+
+  it("reads a state file from before fingerprints without waking for old results", async () => {
+    const t = setup("live", {}, { boot: 1, finished: { s1: 30_000, s2: 30_000 }, attention: {}, shown: {} });
+    const owners = { s1: ["Trace Engineer"], s2: ["Trace Engineer"] };
+    const done = (updatedAt: number) => ({
+      status: "idle",
+      updatedAt,
+      createdAt: 1,
+      summary: "ok",
+      work: { state: "complete", agents: 0 },
+    });
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: done(30_000), s2: done(45_000) } }));
+    expect(t.woken.map((w) => w.payload.session)).toEqual(["s2"]);
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: done(31_000), s2: done(46_000) } }));
+    expect(t.woken).toHaveLength(1);
   });
 });

@@ -82,6 +82,7 @@ const sessionStateSchema = z.object({
     .object({
       state: z.string().nullish(),
       active: z.number().nullish(),
+      agents: z.number().nullish(),
       jobs: z.number().nullish(),
       approvals: z.number().nullish(),
     })
@@ -135,7 +136,8 @@ const shownSchema = z.object({
 
 const bridgeStateSchema = z.object({
   boot: z.number().catch(0),
-  finished: z.record(z.string(), z.number()).catch({}),
+  /** Per session: the fingerprint (receipt, summary) of the last finished state it woke its owner for. */
+  finished: z.record(z.string(), z.union([z.number(), z.string()])).catch({}),
   attention: z.record(z.string(), z.string()).catch({}),
   shown: z.record(z.string(), shownSchema).catch({}),
 });
@@ -150,6 +152,18 @@ export interface StudioBridgeOptions {
 }
 
 const FINISHED = new Set(["idle", "review", "done"]);
+
+/** Short stable hash of a text (FNV-1a), for change marks kept in state.json. */
+function hashText(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i += 1) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193) >>> 0;
+  return h.toString(36);
+}
+
+/** A finished session wakes its owner once per (receipt, summary): review -> idle with nothing new is no news. */
+function finishedPrint(state: SessionState): string {
+  return `${state.receipt ?? ""}|${hashText(state.summary ?? "")}`;
+}
 const NEEDS_YOU = new Set(["needs-you", "blocked"]);
 
 export class StudioBridge {
@@ -502,14 +516,25 @@ export class StudioBridge {
       if (!agent) continue;
       const updated = state.updatedAt ?? 0;
       const running = state.work?.state === "running" || (state.work?.active ?? 0) > 0;
+      // The session's own turn. Background jobs (a CI watcher) don't hold back "finished": the turn ended and wrote
+      // its result; the job's outcome comes as a later change. Older remotes don't report agents: any running work.
+      const turnRunning = state.work?.agents == null ? running : state.work.agents > 0;
+      const finished = !turnRunning && FINISHED.has(String(state.status)) && Boolean(state.summary);
+      const print = finishedPrint(state);
       const known = this.#state.finished[sid];
-      if (known === undefined) {
-        this.#state.finished[sid] = updated;
-        continue;
+      if (known === undefined || typeof known === "number") {
+        // First sight (or a state file from before fingerprints): a result already there is old news; a session
+        // still at work has no finished result yet, so its first one wakes the owner.
+        this.#state.finished[sid] = finished ? print : "";
+        const changed = typeof known === "number" && updated > known;
+        if (!(finished && changed)) continue;
       }
-      if (!running && FINISHED.has(String(state.status)) && state.summary && updated > known) {
-        this.#state.finished[sid] = updated;
-        if (updated > (state.createdAt ?? 0) + 5000) await this.#wake(agent, account, sid, "finished", state, live);
+      if (finished) {
+        if (this.#state.finished[sid] !== print || typeof known === "number") {
+          this.#state.finished[sid] = print;
+          delete this.#state.attention[sid];
+          if (updated > (state.createdAt ?? 0) + 5000) await this.#wake(agent, account, sid, "finished", state, live);
+        }
         continue;
       }
       const why: string[] = [];
@@ -517,7 +542,8 @@ export class StudioBridge {
         why.push(`status ${state.status}`);
       if (running && !(state.work?.jobs ?? 0) && updated && this.#now() - updated > STUCK_MS)
         why.push("no progress for 15+ min");
-      const mark = why.length ? `${why.join("|")}@${updated}` : "";
+      // Once per real change: the reason and the session's summary, not its update time (it changes on every write).
+      const mark = why.length ? `${why.join("|")}#${hashText(state.summary ?? "")}` : "";
       if (mark && this.#state.attention[sid] !== mark)
         await this.#wake(agent, account, sid, "needs-attention", state, live, why);
       if (mark) this.#state.attention[sid] = mark;

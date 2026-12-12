@@ -135,9 +135,10 @@ def last_ai(chat):
     return mid, txt, m.get("timestamp") or m.get("serverWriteTs") or 0
 
 
-def pending_asks(rows, owners, carded):
+def pending_asks(rows, owners, carded, work=None):
     """Questions for Nima in agent-linked sessions: an unanswered decision page, or a finished reply that waits on him
-    (status needs-you/blocked, an off-spec status, or 'working' whose reply ends by asking him)."""
+    (status needs-you/blocked, an off-spec status, or 'working' whose reply ends by asking him). Not while the
+    session's own turn still runs (work: agents > 0): a message mid-turn is thinking aloud, not a question yet."""
     res = []
     for sid, s in rows.items():
         if not isinstance(s, dict) or s.get("archived") or sid not in owners: continue
@@ -159,6 +160,7 @@ def pending_asks(rows, owners, carded):
                     continue
         st = s.get("status")
         if st in TERMINAL + ("stopped", "archived", "idle", "review") or not s.get("chatId") or sid in carded: continue
+        if ((work or {}).get(sid) or {}).get("agents"): continue
         mid, txt, ts = last_ai(s["chatId"])
         if not mid or not txt.strip(): continue
         if st == "working":
@@ -203,7 +205,7 @@ def snapshot(args, full, cache):
     report = set(args.get("sessions") or []) | set(owners)
     cards = pending_cards(rows, owners)
     if full:
-        cache["asks"] = pending_asks(rows, owners, set(card_owners().values()))
+        cache["asks"] = pending_asks(rows, owners, set(card_owners().values()), work)
     return {"sessions": session_states(rows, sorted(report), work), "cards": cards, "asks": cache.get("asks") or [],
             "owners": owners}
 

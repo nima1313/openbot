@@ -2,7 +2,7 @@
   "name": "openbot",
   "productName": "OpenBot",
   "desktopName": "openbot.desktop",
-  "version": "0.88.0",
+  "version": "0.89.0",
   "description": "A local-first multi-agent desktop workspace for Codex, Claude, and Grok.",
   "author": {
     "name": "Norbert Bodziony",
@@ -276,7 +276,7 @@
     "test:browser:framer-live": "bun scripts/browser-smoke.ts --framer-live",
     "test:codex": "bun scripts/codex-doctor.ts --strict",
     "test:acp-directories": "bun scripts/acp-additional-directories-e2e.ts",
-    "test:acp-flavors": "bun scripts/acp-flavor-e2e.ts",
+    "test:acp-flavors": "bun scripts/acp-flavor-e2e.ts && bun scripts/acp-sign-in-errors-e2e.ts",
     "test:acp-subagents": "bun scripts/acp-subagents-e2e.ts",
     "test:process-launcher": "bun scripts/process-launcher-e2e.ts",
     "test:windows-launcher-acp-start": "bun scripts/windows-launcher-acp-start-e2e.ts",
@@ -329,7 +329,8 @@
     "test:codex-context-full": "bun scripts/codex-context-full-e2e.ts",
     "test:opencode-tool-trim": "bun scripts/opencode-tool-trim-e2e.ts",
     "smoke:opencode-agent": "bun scripts/opencode-agent-smoke.ts",
-    "test:muse-instructions-once": "bun scripts/muse-instructions-once-e2e.ts && bun run test:muse-signed-in-recursive-schema",
+    "test:muse-chat-drop": "bun scripts/muse-chat-drop-e2e.ts",
+    "test:muse-instructions-once": "bun scripts/muse-instructions-once-e2e.ts && bun run test:muse-signed-in-recursive-schema && bun run test:muse-chat-drop",
     "test:muse-signed-in-recursive-schema": "bun scripts/muse-signed-in-recursive-schema-e2e.ts",
     "test:provider-conformance": "bun scripts/provider-conformance-e2e.ts",
     "test:provider-cli-canary": "bun scripts/provider-cli-canary.ts",
@@ -404,7 +405,7 @@
     "test:workflow-step-settings": "bun scripts/workflow-step-settings-e2e.ts",
     "test:workflow-team-api": "bun scripts/workflow-team-api-e2e.ts",
     "test:instance-transfer": "bun scripts/instance-transfer-everything-e2e.ts && bun scripts/instance-transfer-mcp-address-e2e.ts",
-    "test:discord-github-files": "bun scripts/discord-github-files-e2e.ts",
+    "test:discord-github-files": "bun scripts/discord-github-files-e2e.ts && bun run test:github-proxy",
     "test:antigravity-accounts": "bun scripts/antigravity-accounts-e2e.ts",
     "test:antigravity-usage-metering": "bun scripts/antigravity-usage-metering-e2e.ts",
     "test:antigravity-quota-failover": "bun scripts/antigravity-quota-failover-e2e.ts",
@@ -473,7 +474,7 @@
     "test:claude-live-context": "bun scripts/claude-live-context-e2e.ts",
     "test:claude-background-hold": "bun scripts/claude-background-hold-e2e.ts && bun scripts/claude-quiet-background-e2e.ts && bun scripts/claude-pool-task-background-e2e.ts",
     "test:claude-turn-context": "bun scripts/claude-turn-context-e2e.ts",
-    "test:claude-late-steer": "bun scripts/claude-late-steer-e2e.ts && bun scripts/claude-steer-idle-release-e2e.ts && bun scripts/claude-steer-idle-release-e2e.ts --drop && bun scripts/claude-steer-idle-release-e2e.ts --exit-mid",
+    "test:claude-late-steer": "bun scripts/claude-late-steer-e2e.ts && bun scripts/claude-steer-idle-release-e2e.ts && bun scripts/claude-steer-idle-release-e2e.ts --drop && bun scripts/claude-steer-idle-release-e2e.ts --exit-mid && bun scripts/claude-stop-queued-steer-e2e.ts && bun scripts/claude-stop-queued-steer-e2e.ts --old-cli && bun scripts/claude-stop-queued-steer-e2e.ts --openbot-stop",
     "test:claude-steer-now": "bun scripts/claude-steer-now-e2e.ts && bun scripts/claude-steer-now-e2e.ts --held=takeover && bun scripts/claude-steer-now-e2e.ts --held=api-key && bun scripts/claude-steer-now-e2e.ts --held=thinking && bun scripts/claude-steer-now-e2e.ts --held=reply",
     "test:claude-process-crash": "bun scripts/claude-process-crash-e2e.ts",
     "test:question-steer-order": "bun scripts/question-steer-order-e2e.ts",
@@ -548,20 +549,26 @@
     "test:remote-protocol": "bun remote/scripts/protocol-e2e.ts",
     "test:remote-sync": "bun scripts/remote-server-sync-e2e.ts",
     "test:remote-sync-webrtc": "bun scripts/remote-server-sync-webrtc-e2e.ts",
+    "test:sync-handshake-latency": "bun scripts/sync-handshake-latency-e2e.ts",
     "test:ipc-input": "bun scripts/ipc-input-e2e.ts",
     "test:automation-cli": "bun scripts/automation-cli-e2e.ts",
     "test:team-api-routes": "bun --preload ./scripts/team-api-routes-e2e-electron.mjs scripts/team-api-routes-e2e.ts",
     "test:crm-team-api": "bun scripts/crm-team-api-e2e.ts",
+    "test:dashboard-number-forms": "bun scripts/dashboard-number-forms-e2e.ts",
     "test:team-api-backpressure": "bun --preload ./scripts/team-api-routes-e2e-electron.mjs scripts/team-api-backpressure-e2e.ts",
     "test:team-legacy-clients": "bun scripts/team-api-legacy-clients-e2e.ts",
     "test:team-protocol-decoders": "bun scripts/team-protocol-decoder-e2e.ts",
     "test:team-protocol-v10": "bun scripts/team-protocol-v10-e2e.ts",
     "test:team-webrtc-wire-parity": "bun scripts/team-webrtc-wire-parity-e2e.ts",
+    "test:fast-sync-connect": "bun scripts/fast-sync-connect-e2e.ts",
     "test:remote-viewer-proxy": "bun scripts/remote-viewer-proxy-e2e.ts",
     "test:server-safe-mode": "bun scripts/server-safe-mode-e2e.ts",
     "test:team-session-revoke": "bun scripts/team-session-revoke-e2e.ts",
+    "test:conditional-read": "bun scripts/conditional-read-bwr-e2e.ts",
     "test:sync": "bun --preload ./scripts/team-api-routes-e2e-electron.mjs scripts/sync-e2e.ts",
     "test:sync-log": "bun --preload ./scripts/team-api-routes-e2e-electron.mjs scripts/sync-log-e2e.ts",
+    "test:mobile-server-sync": "bun --preload ./scripts/team-api-routes-e2e-electron.mjs scripts/mobile-server-sync-e2e.ts",
+    "test:mobile-workspace-cache": "bun scripts/mobile-workspace-cache-e2e.ts",
     "test:queue-window": "bun scripts/queue-window-e2e.ts",
     "test:web-sync": "bun scripts/web-sync-e2e.ts",
     "test:extension-sync": "bun scripts/browser-extension-sync-e2e.ts",
@@ -658,6 +665,7 @@
     "test:apns-failure-log": "bun apps/auth-api/scripts/apns-failure-log-e2e.ts",
     "test:apns-provider-token": "node apps/auth-api/scripts/apns-provider-token-e2e.ts",
     "test:github-installation-tokens": "node apps/auth-api/scripts/github-installation-tokens-e2e.ts",
+    "test:github-proxy": "bun scripts/github-proxy-e2e.ts",
     "test:wear-push": "bun apps/auth-api/scripts/wear-push-e2e.ts",
     "test:host-replica-reads": "bun apps/auth-api/scripts/host-replica-reads-e2e.ts",
     "test:d1-replica-reads-all": "bun apps/auth-api/scripts/d1-replica-reads-all-e2e.ts",
@@ -681,6 +689,7 @@
     "test:signin-d1": "bun apps/auth-api/scripts/signin-d1-e2e.ts --no-build",
     "test:billing-d1-dual-write": "bun apps/auth-api/scripts/billing-d1-dual-write-e2e.ts --no-build",
     "test:apps-d1-dual-write": "bun apps/auth-api/scripts/apps-d1-dual-write-e2e.ts --no-build",
+    "test:host-d1-capture": "bun apps/auth-api/scripts/host-d1-capture-e2e.ts",
     "test:activity-truth": "bun apps/auth-api/scripts/activity-truth-e2e.ts --no-build",
     "test:billing-object": "bun apps/auth-api/scripts/billing-object-e2e.ts --no-build",
     "test:session-truth-shadow": "bun apps/auth-api/scripts/session-truth-shadow-e2e.ts --no-build",
@@ -790,6 +799,7 @@
     "solid-js": "2.0.3",
     "thumbhash": "0.1.1",
     "tldts": "7.4.19",
+    "undici": "7.30.1",
     "ws": "8.23.0",
     "yaml": "catalog:",
     "zod": "catalog:"
@@ -872,6 +882,7 @@
     "@expo/cli@58.1.20": "patches/@expo%2Fcli@58.1.20.patch",
     "@bacons/apple-targets@5.0.0": "patches/@bacons%2Fapple-targets@5.0.0.patch",
     "app-builder-lib@26.18.0": "patches/app-builder-lib@26.18.0.patch",
+    "node-gyp@12.4.0": "patches/node-gyp@12.4.0.patch",
     "lucide-solid@1.84.0": "patches/lucide-solid@1.84.0.patch",
     "lucide-react-native@1.84.0": "patches/lucide-react-native@1.84.0.patch",
     "expo-camera@58.0.14": "patches/expo-camera@58.0.14.patch",
@@ -900,11 +911,17 @@
     "@react-native/dev-middleware": {
       "ws": "7.5.14"
     },
+    "app-builder-lib": {
+      "tar": "8.1.6"
+    },
     "metro": {
       "ws": "7.5.14"
     },
     "miniflare": {
       "ws": "8.23.0"
+    },
+    "node-gyp": {
+      "tar": "8.1.6"
     },
     "react-devtools-core": {
       "ws": "7.5.14"

@@ -326,6 +326,7 @@ interface AcpTurn {
   text: string;
   thought: string;
   thoughtStarted: boolean;
+  thoughtPart: string | null;
   receivedOutput: boolean;
   promptConfirmed: boolean;
   reasoned: boolean;
@@ -507,6 +508,7 @@ interface HistoryReplay {
   currentUserMessageId: string | null;
   currentUserItemId: string | null;
   currentAgentItemId: string | null;
+  currentThoughtPart: string | null;
   turnHasOutput: boolean;
   turnSequence: number;
   currentTurnStartedAt: number | undefined;
@@ -736,6 +738,7 @@ export class AcpAgentClient extends EventEmitter<ClientEvents> {
   #modelListSettled = false;
   #lastTurnStartedAt = 0;
   #signedIn = false;
+  #mainSignInCheck: Deferred.Deferred<boolean> | null = null;
   readonly #subagents = newSubagentState();
   readonly #subagentThreads = new Map<string, string>();
   readonly #openCodeLaunches: OpenCodeLaunches = new Map();
@@ -886,6 +889,7 @@ export class AcpAgentClient extends EventEmitter<ClientEvents> {
       currentUserMessageId: null,
       currentUserItemId: null,
       currentAgentItemId: null,
+      currentThoughtPart: null,
       turnHasOutput: false,
       turnSequence: 0,
       currentTurnStartedAt: undefined,
@@ -1812,6 +1816,31 @@ export class AcpAgentClient extends EventEmitter<ClientEvents> {
     return transport;
   });
 
+  #stoppedBeforeStart(): ProviderStoppedError {
+    return new ProviderStoppedError(
+      this.#label,
+      sourceText("error.provider.stoppedBeforeStart", { provider: this.#label }),
+    );
+  }
+
+  readonly #mainConnectionSignedIn = Effect.fn("AcpAgentClient.mainConnectionSignedIn")(function* (
+    this: AcpAgentClient,
+  ): Effect.fn.Return<boolean> {
+    const pending = this.#mainSignInCheck;
+    if (pending) return yield* Deferred.await(pending);
+    const check = Deferred.makeUnsafe<boolean>();
+    this.#mainSignInCheck = check;
+    return yield* Effect.result(this.#discoverModels()).pipe(
+      Effect.map((discovered) => Result.isSuccess(discovered) || !isAuthenticationError(discovered.failure.cause)),
+      Effect.onExit((exit) =>
+        Effect.suspend(() => {
+          if (this.#mainSignInCheck === check) this.#mainSignInCheck = null;
+          return Deferred.succeed(check, Exit.isSuccess(exit) ? exit.value : true);
+        }),
+      ),
+    );
+  });
+
   #explainSessionEnd(
     transport: AcpConnection,
     error: unknown,
@@ -2345,10 +2374,24 @@ export class AcpAgentClient extends EventEmitter<ClientEvents> {
                 this.emit("exit", new Error(blocked));
                 return yield* providerFailure(new Error(blocked));
               }
-              this.#signedIn = false;
-              this.emit("exit", new Error(this.options.signInMessage));
+              if (transport && this.#signedIn && (yield* this.#mainConnectionSignedIn())) {
+                logger.warn("An ACP session process refused its sign-in, but the main connection accepted it.", {
+                  provider: this.provider,
+                });
+                return yield* providerFailure(this.#stoppedBeforeStart());
+              }
+              if (this.#signedIn) {
+                this.#signedIn = false;
+                this.emit(
+                  "exit",
+                  transport
+                    ? new ProviderSignInError({ message: this.options.signInMessage })
+                    : new Error(this.options.signInMessage),
+                );
+              }
             }
             if (!this.#signedIn) return yield* providerFailure(new Error(this.options.signInMessage));
+            if (error instanceof ProviderStoppedError) return yield* providerFailure(error);
             return yield* transport ? yield* this.#explainSessionEnd(transport, error) : providerFailure(error);
           }
         }),
@@ -2585,6 +2628,7 @@ export class AcpAgentClient extends EventEmitter<ClientEvents> {
       replay.currentUserMessageId = messageId;
       replay.currentUserItemId = null;
       replay.currentAgentItemId = null;
+      replay.currentThoughtPart = null;
     } else if (replay.currentTurnId === null) {
       replay.turnSequence += 1;
       replay.currentTurnId = `${notification.sessionId}:history:${String(replay.turnSequence).padStart(12, "0")}`;
@@ -2592,6 +2636,7 @@ export class AcpAgentClient extends EventEmitter<ClientEvents> {
       replay.currentUserMessageId = update.sessionUpdate === "user_message_chunk" ? messageId : null;
       replay.currentUserItemId = null;
       replay.currentAgentItemId = null;
+      replay.currentThoughtPart = null;
     } else if (update.sessionUpdate === "user_message_chunk" && replay.currentUserMessageId === null) {
       replay.currentUserMessageId = messageId;
     }
@@ -2657,12 +2702,16 @@ export class AcpAgentClient extends EventEmitter<ClientEvents> {
       replay.currentAgentItemId = null;
       const id = `${turnId}:thought`;
       const previous = replay.itemsById.get(id);
+      const part = this.#thoughtPart(update);
+      const opensPart = part !== null && replay.currentThoughtPart !== null && part !== replay.currentThoughtPart;
+      replay.currentThoughtPart = part ?? replay.currentThoughtPart;
+      const before = previous?.text ?? "";
       replay.itemsById.set(id, {
         ...(previous ?? {}),
         id,
         type: "agentMessage",
         phase: "commentary",
-        text: `${previous?.text ?? ""}${update.content.text}`,
+        text: `${before}${thoughtPartText(before, opensPart, update.content.text)}`,
       });
       return;
     }
@@ -2905,6 +2954,7 @@ export class AcpAgentClient extends EventEmitter<ClientEvents> {
       text: "",
       thought: "",
       thoughtStarted: false,
+      thoughtPart: null,
       receivedOutput: false,
       promptConfirmed: false,
       reasoned: false,
@@ -4154,7 +4204,10 @@ export class AcpAgentClient extends EventEmitter<ClientEvents> {
     }
     if (update.sessionUpdate === "agent_thought_chunk" && update.content.type === "text") {
       if (update.content.text.trim()) turn.reasoned = true;
-      this.#appendThought(thread, turn, update.content.text);
+      const part = update.content.text ? this.#thoughtPart(update) : null;
+      const opensPart = part !== null && turn.thoughtPart !== null && part !== turn.thoughtPart;
+      turn.thoughtPart = part ?? turn.thoughtPart;
+      this.#appendThought(thread, turn, thoughtPartText(turn.thought, opensPart, update.content.text));
       return;
     }
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
@@ -4504,7 +4557,13 @@ export class AcpAgentClient extends EventEmitter<ClientEvents> {
     this.#countRepeatedText(thread, turn, "thought", turn.thought);
     turn.thought = "";
     turn.thoughtStarted = false;
+    turn.thoughtPart = null;
     turn.thoughtItemId = `${turn.id}:thought:${turn.messages.length}`;
+  }
+
+  #thoughtPart(update: SessionNotification["update"]): string | null {
+    const id = contentMessageId(update);
+    return id !== null && this.#flavor.thoughtPartIds?.test(id) ? id : null;
   }
 
   #countRepeatedStep(
@@ -6132,6 +6191,12 @@ function afterShownTail(updates: readonly SessionUpdate[], start: number, tail: 
     matched[kind] = next;
   }
   return updates.length;
+}
+
+function thoughtPartText(before: string, opensPart: boolean, text: string): string {
+  if (!opensPart || !text || !before.trim()) return text;
+  const lineBreaks = (/\n*$/u.exec(before)?.[0].length ?? 0) + (/^\n*/u.exec(text)?.[0].length ?? 0);
+  return `${"\n".repeat(Math.max(0, 2 - lineBreaks))}${text}`;
 }
 
 function compactText(text: string): string {

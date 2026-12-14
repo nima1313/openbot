@@ -10,7 +10,7 @@ import { openBotToolFailure, openBotToolResult } from "./routine-tools";
 export const MANA_STUDIO_TOOL = "mana_studio";
 
 export const MANA_STUDIO_ACTIONS = ["projects", "start", "send", "status", "stop", "list", "link", "move"] as const;
-export const MANA_ACCOUNT_CHOICES = ["nima", "nima2", "sajad", "richest"] as const;
+export const MANA_ACCOUNT_CHOICES = ["nima", "nima2", "sajad", "sajad2", "richest"] as const;
 
 export const manaStudioToolSchema = z.object({
   action: z.enum(MANA_STUDIO_ACTIONS),

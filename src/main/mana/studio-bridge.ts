@@ -32,12 +32,14 @@ import {
  * mana-bridge/bridge.log. Session routing: home/OpenBot/Shared/studio/session-accounts.json (default nima).
  */
 
-export const MANA_ACCOUNTS = ["nima", "nima2", "sajad"] as const;
+export const MANA_ACCOUNTS = ["nima", "nima2", "sajad", "sajad2"] as const;
 export type ManaAccount = (typeof MANA_ACCOUNTS)[number];
 export const ACCOUNT_AGENT_NAMES: Record<ManaAccount, string> = {
   nima: "Mana: Nima",
   nima2: "Mana: Nima 2",
   sajad: "Mana: Sajad",
+  // Sajad 2 (joined 14 Dec 2026) has no agent of its own; its session-less cards go to the agent that runs the cloud box.
+  sajad2: "ManaBotProjectManager",
 };
 export const EVENTS_ROUTINE_NAME = "Mana Studio events";
 const EVENTS_ROUTINE_INSTRUCTION = [

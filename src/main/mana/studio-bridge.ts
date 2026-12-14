@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import type { UiBlockSpec } from "@openbot/contracts/ui-blocks";
 import { z } from "zod";
 import REMOTE_SOURCE from "../../../mana/studio/bridge_remote.py?raw";
+import { CAPTAIN_ACTS, jevAsk } from "./jev";
 import type { ManaHub } from "./mana-hub";
 import {
   ASK_NO,
@@ -58,6 +59,8 @@ const STUCK_MS = 15 * 60_000;
  * waits longer than MAX_WAIT_MS.
  */
 const SETTLE_MS = 2 * 60_000;
+/** Jev must be this sure that the captain would do nothing before a wake is dropped (replay of 13-14 Dec). */
+const JEV_SKIP_AT = 0.9;
 const GAP_MS = 10 * 60_000;
 const MAX_WAIT_MS = 30 * 60_000;
 
@@ -163,6 +166,8 @@ const bridgeStateSchema = z.object({
     )
     .catch({}),
   lastWake: z.record(z.string(), z.number()).catch({}),
+  /** Per session: the last event its owner saw or Jev judged (for Jev's "repeats what it saw"). */
+  told: z.record(z.string(), z.string()).catch({}),
 });
 type BridgeState = z.infer<typeof bridgeStateSchema>;
 
@@ -172,6 +177,8 @@ export interface StudioBridgeOptions {
   home?: string;
   log?: (line: string) => void;
   now?: () => number;
+  /** P(the captain will do nothing with this event), or null when unknown. Default: Jev (jev.ts). */
+  nothingChance?: (state: Record<string, string>) => Promise<number | null>;
 }
 
 const FINISHED = new Set(["idle", "review", "done"]);
@@ -198,6 +205,7 @@ export class StudioBridge {
   readonly #seen = new Map<string, SessionState & { account: ManaAccount; owners: string[] }>();
   readonly #now: () => number;
   readonly #log: (line: string) => void;
+  readonly #nothingChance: (state: Record<string, string>) => Promise<number | null>;
   readonly #uploaded = new Map<ManaAccount, string>();
   readonly #remoteHash = createHash("sha1").update(REMOTE_SOURCE).digest("hex").slice(0, 12);
   #state: BridgeState;
@@ -211,6 +219,8 @@ export class StudioBridge {
     this.#routing = join(home, "home/OpenBot/Shared/studio/session-accounts.json");
     this.#ownersFile = join(this.#dir, "owners.json");
     this.#now = options.now ?? Date.now;
+    this.#nothingChance =
+      options.nothingChance ?? (async (state) => (await jevAsk(home, state, CAPTAIN_ACTS))?.nothing ?? null);
     mkdirSync(this.#dir, { recursive: true });
     const file = join(this.#dir, "bridge.log");
     this.#log =
@@ -603,6 +613,35 @@ export class StudioBridge {
     return true;
   }
 
+  /**
+   * Jev's cheap check before an expensive captain turn (14 Dec 2026): skip only when Jev is >= 90% sure the captain
+   * would do nothing. Never for a session waiting on a person (needs-you, blocked) or a summary about approvals,
+   * decisions, Nima, failures or errors; any Jev error or timeout wakes as before. Logged as "jev-skip".
+   */
+  async #nothingToDo(
+    account: ManaAccount,
+    sid: string,
+    event: "finished" | "needs-attention",
+    state: SessionState,
+    why: string[],
+    told: string,
+  ): Promise<boolean> {
+    const summary = state.summary ?? "";
+    if (NEEDS_YOU.has(String(state.status))) return false;
+    if (/approv|decision|decide|nima|your ok|merge ok|fail|error|refused|denied|blocked/i.test(summary)) return false;
+    const p = await this.#nothingChance({
+      event,
+      status: String(state.status ?? ""),
+      reason: why.join(", "),
+      summary,
+      receipt: String(state.receipt ?? ""),
+      previous_event_the_captain_saw: told,
+    }).catch(() => null);
+    if (p === null || p < JEV_SKIP_AT) return false;
+    this.#log(`${account}: jev-skip ${event} ${sid} p=${p.toFixed(2)}`);
+    return true;
+  }
+
   /** Shown already: live cards always count; a card only logged in shadow mode is shown for real once live. */
   #done(key: string, live: boolean): boolean {
     const shown = this.#state.shown[key];
@@ -624,6 +663,11 @@ export class StudioBridge {
     live: boolean,
     why: string[] = [],
   ): Promise<void> {
+    const told = this.#state.told?.[sid] ?? "none";
+    const seen = `${event} / ${String(state.status)}: ${state.summary ?? ""}`;
+    this.#state.told ??= {};
+    this.#state.told[sid] = seen;
+    if (await this.#nothingToDo(account, sid, event, state, why, told)) return;
     this.#log(`${account}: ${event} ${sid} -> ${agent.name}${live ? "" : " [shadow]"}`);
     if (!live) return;
     const payload = JSON.stringify({
@@ -647,7 +691,7 @@ export class StudioBridge {
     try {
       return bridgeStateSchema.parse(JSON.parse(readFileSync(join(this.#dir, "state.json"), "utf8")));
     } catch {
-      return { boot: 0, finished: {}, attention: {}, shown: {}, pending: {}, lastWake: {} };
+      return { boot: 0, finished: {}, attention: {}, shown: {}, pending: {}, lastWake: {}, told: {} };
     }
   }
 

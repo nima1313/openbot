@@ -10,7 +10,12 @@ const AGENTS = [
   { id: "a-sajad", name: "Mana: Sajad" },
 ];
 
-function setup(mode: "live" | "shadow" | null, routing: Record<string, string> = {}, state?: object) {
+function setup(
+  mode: "live" | "shadow" | null,
+  routing: Record<string, string> = {},
+  state?: object,
+  nothingChance: (s: Record<string, string>) => Promise<number | null> = async () => null,
+) {
   const home = mkdtempSync(join(tmpdir(), "mana-bridge-"));
   mkdirSync(join(home, "mana-bridge"), { recursive: true });
   mkdirSync(join(home, "home/OpenBot/Shared/studio"), { recursive: true });
@@ -41,14 +46,33 @@ function setup(mode: "live" | "shadow" | null, routing: Record<string, string> =
       return { code: 0, stdout: '{"result": "answered"}\n', stderr: "" };
     },
   };
-  const bridge = new StudioBridge({ hub, host, home, log: () => {}, now: () => clock });
+  const lines: string[] = [];
+  const bridge = new StudioBridge({
+    hub,
+    host,
+    home,
+    log: (line) => lines.push(line),
+    now: () => clock,
+    nothingChance,
+  });
   /** Handle a snapshot as the live loop would over time: now and again after the settle time and wake gap passed. */
   const settle = async (account: Parameters<StudioBridge["handle"]>[0], s: Snapshot) => {
     await bridge.handle(account, s);
     clock += 11 * 60_000;
     await bridge.handle(account, s);
   };
-  return { bridge, posted, closed, woken, shells, home, settle, tick: (ms: number) => (clock += ms), now: () => clock };
+  return {
+    bridge,
+    posted,
+    closed,
+    woken,
+    shells,
+    home,
+    settle,
+    lines,
+    tick: (ms: number) => (clock += ms),
+    now: () => clock,
+  };
 }
 
 const snap = (part: Partial<Snapshot>): Snapshot => ({
@@ -298,5 +322,41 @@ describe("Mana Studio bridge", () => {
       t.tick(60_000);
     }
     expect(t.woken).toHaveLength(1);
+  });
+  it("asks Jev before a wake and drops it only when Jev is sure and nobody waits on Nima (14 Dec cost)", async () => {
+    const asked: Record<string, string>[] = [];
+    const t = setup("live", {}, undefined, async (s) => {
+      asked.push(s);
+      return s.summary.startsWith("unsure") ? 0.6 : s.summary.startsWith("down") ? null : 0.97;
+    });
+    const owners = { s1: ["Trace Engineer"], s2: ["Trace Engineer"], s3: ["Trace Engineer"], s4: ["Trace Engineer"] };
+    const s = (status: string, summary: string) => ({
+      status,
+      updatedAt: 50_000,
+      createdAt: 1,
+      summary,
+      work: { state: "complete", active: 0, agents: 0, jobs: 0 },
+    });
+    const sessions = {
+      s1: s("idle", "CI still running on #120, nothing new"),
+      s2: s("blocked", "CI still running on #120"),
+      s3: s("idle", "PR #31 green, ready for Nima's merge OK"),
+      s4: s("idle", "unsure: report written"),
+    };
+    await t.bridge.handle(
+      "nima",
+      snap({ owners, sessions: Object.fromEntries(Object.keys(sessions).map((k) => [k, s("working", "x")])) }),
+    );
+    await t.settle("nima", snap({ owners, sessions }));
+    // s1 dropped (Jev 0.97); s2 waits on a person and s3 mentions Nima: never asked; s4: Jev unsure -> wake
+    expect(t.woken.map((w) => w.payload.session).sort()).toEqual(["s2", "s3", "s4"]);
+    expect(asked.map((a) => a.summary).sort()).toEqual([
+      "CI still running on #120, nothing new",
+      "unsure: report written",
+    ]);
+    expect(t.lines.some((line) => line.includes("jev-skip finished s1"))).toBe(true);
+    // Jev down: wake as before
+    await t.settle("nima", snap({ owners, sessions: { s1: s("idle", "down: merged #120") } }));
+    expect(t.woken.map((w) => w.payload.session)).toContain("s1");
   });
 });

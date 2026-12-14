@@ -1,0 +1,85 @@
+import { readFileSync } from "node:fs";
+import { request } from "node:http";
+import { join } from "node:path";
+import { z } from "zod";
+
+/**
+ * ManaBot: TypeSafe's Jev ("System One": answers choice questions about a state with probabilities; $0.042 per 1M
+ * input tokens, output free) through the ManaBot connect gateway on 127.0.0.1, which adds the saved TypeSafe key.
+ * Used where a cheap yes/no saves an expensive model turn (14 Dec 2026, Nima: "use Jev to cut Mana cost").
+ * Never throws: null when Jev can't answer in time, so callers fall back to the safe choice.
+ */
+
+const answerSchema = z.object({
+  answers: z.record(
+    z.string(),
+    z.object({ choice: z.string().optional(), probabilities: z.record(z.string(), z.number()) }),
+  ),
+});
+
+export type JevQuestion = { instructions: string; criteria: Record<string, string> };
+
+export async function jevAsk(
+  home: string,
+  state: Record<string, string>,
+  question: JevQuestion,
+  timeoutMs = 8000,
+): Promise<Record<string, number> | null> {
+  let key: string;
+  try {
+    key = readFileSync(join(home, "gateway-state/key"), "utf8").trim();
+  } catch {
+    return null;
+  }
+  const port = Number(process.env.MANABOT_CONNECT_PORT ?? 50455);
+  const body = JSON.stringify({ model: "jev-latest", state, questions: { q: { type: "choice", ...question } } });
+  const raw = await new Promise<string | null>((resolve) => {
+    const req = request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/connect/typesafe/v1/systemone",
+        method: "POST",
+        timeout: timeoutMs,
+        headers: {
+          authorization: `Bearer ${key}`,
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(body),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => resolve(res.statusCode === 200 ? Buffer.concat(chunks).toString("utf8") : null));
+        res.on("error", () => resolve(null));
+      },
+    );
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => resolve(null));
+    req.end(body);
+  });
+  if (!raw) return null;
+  try {
+    return answerSchema.parse(JSON.parse(raw)).answers.q?.probabilities ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Studio event -> will the captain do anything with it? Wording tested on the 325 real wakes of 13-14 Dec. */
+export const CAPTAIN_ACTS: JevQuestion = {
+  instructions:
+    "A coding session (run by a cheaper worker model) reports an event to its captain agent. Waking the captain costs an " +
+    "expensive model turn. The captain's rules: on 'finished' it reads the result and reports it to its human or starts " +
+    "the next step; on 'needs-attention' it tells its human what the session needs, but says nothing when the session is " +
+    "simply still working, when the event repeats one it already saw, or when only an approval card is open (the human " +
+    "already sees that card). Pick what the captain will do with this event.",
+  criteria: {
+    act:
+      "The captain will report something new to its human or take a step: a final result, a merged or deployed change, " +
+      "a failure or error, a decision or question that needs the human, or the next task to start.",
+    nothing:
+      "The captain will say nothing and do nothing: the session is still running or working again, CI or a job is still " +
+      "in progress, it repeats what the captain already saw, or the only open item is an approval card the human already sees.",
+  },
+};

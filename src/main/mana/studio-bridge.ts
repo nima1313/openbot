@@ -38,8 +38,7 @@ export const ACCOUNT_AGENT_NAMES: Record<ManaAccount, string> = {
   nima: "Mana: Nima",
   nima2: "Mana: Nima 2",
   sajad: "Mana: Sajad",
-  // Sajad 2 (joined 14 Dec 2026) has no agent of its own; its session-less cards go to the agent that runs the cloud box.
-  sajad2: "ManaBotProjectManager",
+  sajad2: "Mana: Sajad 2",
 };
 export const EVENTS_ROUTINE_NAME = "Mana Studio events";
 const EVENTS_ROUTINE_INSTRUCTION = [

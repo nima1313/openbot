@@ -43,6 +43,12 @@ function setup(
       shells.push({ account, cmd });
       if (cmd.startsWith("cat ")) return { code: 0, stdout: "", stderr: "" };
       if (cmd.startsWith("mkdir")) return { code: 0, stdout: "ok\n", stderr: "" };
+      if (cmd.includes("bridge_remote.py status "))
+        return {
+          code: 0,
+          stdout: `${JSON.stringify({ ok: true, receipt: { kind: "pr", pr: 7 }, receiptMissing: false, waitingForApproval: false, work: { state: "complete" }, recent: [{ text: "Merged #7, CI green." }] })}\n`,
+          stderr: "",
+        };
       return { code: 0, stdout: '{"result": "answered"}\n', stderr: "" };
     },
   };
@@ -358,5 +364,26 @@ describe("Mana Studio bridge", () => {
     // Jev down: wake as before
     await t.settle("nima", snap({ owners, sessions: { s1: s("idle", "down: merged #120") } }));
     expect(t.woken.map((w) => w.payload.session)).toContain("s1");
+  });
+  it("puts the session's result in a finished wake so the captain needs no status call (14 Dec cost)", async () => {
+    const t = setup("live");
+    const owners = { s1: ["Trace Engineer"] };
+    const s = (status: string) => ({
+      status,
+      updatedAt: 50_000,
+      createdAt: 1,
+      summary: "Merged #7",
+      work: { state: "complete", active: 0, agents: 0, jobs: 0 },
+    });
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("working") } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: s("idle") } }));
+    expect(t.woken).toHaveLength(1);
+    expect(t.woken[0]?.payload.result).toEqual({
+      receipt: { kind: "pr", pr: 7 },
+      receiptMissing: false,
+      waitingForApproval: false,
+      work: { state: "complete" },
+      lastMessage: "Merged #7, CI green.",
+    });
   });
 });

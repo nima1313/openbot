@@ -44,8 +44,9 @@ export const ACCOUNT_AGENT_NAMES: Record<ManaAccount, string> = {
 export const EVENTS_ROUTINE_NAME = "Mana Studio events";
 const EVENTS_ROUTINE_INSTRUCTION = [
   "A Mana Studio session you own changed. OpenBot's Mana bridge sent this; no agent relayed it.",
-  "Read the event below. finished: check the session's result (studio.py status) and report it to Nima the way your",
-  "task asked, or continue your plan. needs-attention: tell Nima what the session needs, in one or two lines.",
+  "Read the event below. finished: the event carries the session's result (summary, receipt and its last message);",
+  "report it to Nima the way your task asked, or continue your plan. Call mana_studio status only when something you",
+  "need is not in the event. needs-attention: tell Nima what the session needs, in one or two lines.",
   "Questions and permission cards for Nima already show as cards in your chat: never answer them yourself.",
   "Do not poll or sleep; you are woken again when something changes.",
 ].join(" ");
@@ -179,6 +180,23 @@ export interface StudioBridgeOptions {
   now?: () => number;
   /** P(the captain will do nothing with this event), or null when unknown. Default: Jev (jev.ts). */
   nothingChance?: (state: Record<string, string>) => Promise<number | null>;
+}
+
+const statusResultSchema = z.object({
+  ok: z.boolean().catch(false),
+  receipt: z.unknown().optional(),
+  receiptMissing: z.boolean().catch(false),
+  waitingForApproval: z.boolean().catch(false),
+  work: z.record(z.string(), z.unknown()).catch({}),
+  recent: z.array(z.object({ text: z.string().catch("") })).catch([]),
+});
+
+interface SessionResult {
+  receipt: unknown;
+  receiptMissing: boolean;
+  waitingForApproval: boolean;
+  work: z.infer<typeof statusResultSchema>["work"];
+  lastMessage?: string;
 }
 
 const FINISHED = new Set(["idle", "review", "done"]);
@@ -670,6 +688,7 @@ export class StudioBridge {
     if (await this.#nothingToDo(account, sid, event, state, why, told)) return;
     this.#log(`${account}: ${event} ${sid} -> ${agent.name}${live ? "" : " [shadow]"}`);
     if (!live) return;
+    const result = event === "finished" ? await this.#result(account, sid) : null;
     const payload = JSON.stringify({
       event,
       session: sid,
@@ -679,11 +698,34 @@ export class StudioBridge {
       ...(why.length ? { why } : {}),
       summary: state.summary,
       receipt: state.receipt ?? null,
+      ...(result ? { result } : {}),
     });
     try {
       await this.#host.wake(agent.id, EVENTS_ROUTINE_NAME, EVENTS_ROUTINE_INSTRUCTION, payload);
     } catch (error) {
       this.#log(`${account}: wake ${agent.name} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /**
+   * What `mana_studio status` would show (full receipt, last message, open approvals), fetched once here so the woken
+   * captain does not spend a model round trip on it (14 Dec 2026: 353 status calls for 325 wakes). Null on any error.
+   */
+  async #result(account: ManaAccount, sid: string): Promise<SessionResult | null> {
+    try {
+      const raw = await this.#remote(account, "status", { session: sid, last: 1 }, 60);
+      const status = statusResultSchema.parse(raw);
+      if (!status.ok) return null;
+      const last = status.recent.at(-1);
+      return {
+        receipt: status.receipt ?? null,
+        receiptMissing: status.receiptMissing,
+        waitingForApproval: status.waitingForApproval,
+        work: status.work,
+        ...(last?.text ? { lastMessage: last.text.slice(-1500) } : {}),
+      };
+    } catch {
+      return null;
     }
   }
 

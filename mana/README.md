@@ -29,7 +29,11 @@ apps/manabot  ── ingress ──▶  manabot-control (control/control.py)
   Claude models sent to `/v1/chat/completions` (OpenCode, or Pi without the extension below) are
   translated, with streaming, tools, images, prompt caching, effort, and thinking blocks kept across tool
   calls. GPT models run tool turns without reasoning: OpenAI allows function tools with reasoning only on
-  `/v1/responses`, which Mana's router does not offer.
+  `/v1/responses`, which Mana's router does not offer (so GPT models that always reason, such as
+  gpt-6.x Astra, are not offered). Gemini models (3.1 Pro, 3.8 Flash, 3.5 Flash Lite) are translated to
+  Google's `generateContent`/`streamGenerateContent`, with tools, images, thinking levels and thought
+  signatures kept across tool calls. A model shows in `/v1/models` only while some account holds its router
+  pass; Gemini needs `router:gemini`, which helpers mint once the hub lists `gemini` in `HUB_ROUTER_PROVIDERS`.
 - `pi/manabot-claude.js`: a global Pi extension. OpenBot registers every custom endpoint with Pi as
   OpenAI Chat Completions; Pi loads global extensions after OpenBot's, so this one re-registers the `mana`
   provider with Claude models on `anthropic-messages` (adaptive thinking, signed thinking blocks, cache

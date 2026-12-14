@@ -3,7 +3,7 @@
 
 OpenBot (Pi or OpenCode harness) talks to it as a custom OpenAI-compatible endpoint.
 GPT models pass through to Mana's OpenAI router; Claude models are translated to
-Anthropic Messages. Pi, with the ManaBot extension (mana/pi), sends Claude models in
+Anthropic Messages; Gemini models are translated to Google's generateContent. Pi, with the ManaBot extension (mana/pi), sends Claude models in
 Anthropic's own format to /v1/messages, which passes them through untranslated.
 Mana credits pay for every call; no provider key is needed.
 """
@@ -30,6 +30,11 @@ if not KEY_FILE.exists():
     KEY_FILE.chmod(0o600)
 GATEWAY_KEY = KEY_FILE.read_text().strip()
 
+_ADAPTIVE = ["low", "medium", "high", "xhigh", "max"]
+_GEMINI = ["low", "medium", "high"]
+# Only models Mana's router serves (checked live 15 Dec 2026). GPT models that always reason (gpt-6.x Astra, gpt-6.1/6.2
+# Sol) are left out: OpenAI refuses function tools with reasoning on /chat/completions, the only chat path the router
+# offers. Claude 4.5 models think with a fixed budget ("budget": True) instead of adaptive thinking.
 MODELS = [
     {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "family": "anthropic", "context": 400000, "max_output": 64000, "efforts": ["low", "medium", "high", "xhigh", "max"], "image": True},
     {"id": "claude-opus-5-5", "name": "Claude Opus 5.5", "family": "anthropic", "context": 400000, "max_output": 64000, "efforts": ["low", "medium", "high", "xhigh", "max"], "image": True},
@@ -39,7 +44,25 @@ MODELS = [
     {"id": "gpt-6.1-terra", "name": "GPT-6.1 Terra", "family": "openai", "context": 400000, "max_output": 128000, "efforts": [], "image": True},
     {"id": "gpt-6-luna", "name": "GPT-6 Luna", "family": "openai", "context": 400000, "max_output": 128000, "efforts": [], "image": True},
     {"id": "gpt-5.6-sol", "name": "GPT-5.6 Sol", "family": "openai", "context": 400000, "max_output": 128000, "efforts": [], "image": True},
+    {"id": "claude-fable-5-1", "name": "Claude Fable 5.1", "family": "anthropic", "context": 400000, "max_output": 64000, "efforts": _ADAPTIVE, "image": True},
+    {"id": "claude-fable-5", "name": "Claude Fable 5", "family": "anthropic", "context": 400000, "max_output": 64000, "efforts": _ADAPTIVE, "image": True},
+    {"id": "claude-opus-5", "name": "Claude Opus 5", "family": "anthropic", "context": 400000, "max_output": 64000, "efforts": _ADAPTIVE, "image": True},
+    {"id": "claude-sonnet-5", "name": "Claude Sonnet 5", "family": "anthropic", "context": 400000, "max_output": 64000, "efforts": _ADAPTIVE, "image": True},
+    {"id": "claude-opus-4-8", "name": "Claude Opus 4.8", "family": "anthropic", "context": 200000, "max_output": 64000, "efforts": _ADAPTIVE, "image": True},
+    {"id": "claude-opus-4-7", "name": "Claude Opus 4.7", "family": "anthropic", "context": 200000, "max_output": 64000, "efforts": _ADAPTIVE, "image": True},
+    {"id": "claude-opus-4-5", "name": "Claude Opus 4.5", "family": "anthropic", "context": 200000, "max_output": 64000, "efforts": ["high"], "budget": True, "image": True, "upstream": "claude-opus-4-5-20251101"},
+    {"id": "claude-haiku-4-5", "name": "Claude Haiku 4.5", "family": "anthropic", "context": 200000, "max_output": 64000, "efforts": ["high"], "budget": True, "image": True},
+    {"id": "gpt-5.6-terra", "name": "GPT-5.6 Terra", "family": "openai", "context": 400000, "max_output": 128000, "efforts": [], "image": True},
+    {"id": "gpt-5.6-luna", "name": "GPT-5.6 Luna", "family": "openai", "context": 400000, "max_output": 128000, "efforts": [], "image": True},
+    {"id": "gpt-5.5", "name": "GPT-5.5", "family": "openai", "context": 400000, "max_output": 128000, "efforts": [], "image": True},
+    {"id": "gpt-5.4", "name": "GPT-5.4", "family": "openai", "context": 400000, "max_output": 128000, "efforts": [], "image": True},
+    {"id": "gpt-5.4-nano", "name": "GPT-5.4 Nano", "family": "openai", "context": 400000, "max_output": 128000, "efforts": [], "image": True},
+    {"id": "gemini-3.1-pro-preview", "name": "Gemini 3.1 Pro", "family": "gemini", "context": 1048576, "max_output": 65536, "efforts": _GEMINI, "image": True},
+    {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "family": "gemini", "context": 1048576, "max_output": 65536, "efforts": _GEMINI, "image": True},
+    {"id": "gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash Lite", "family": "gemini", "context": 1048576, "max_output": 65536, "efforts": _GEMINI, "image": True},
 ]
+# Router provider per model family: a model is offered only while some account holds that provider's pass.
+PROVIDER_OF = {"anthropic": "anthropic", "openai": "openai", "gemini": "gemini"}
 BY_ID = {m["id"]: m for m in MODELS}
 
 STOP_REASONS = {"end_turn": "stop", "stop_sequence": "stop", "tool_use": "tool_calls", "max_tokens": "length", "refusal": "content_filter", "pause_turn": "stop"}
@@ -128,15 +151,27 @@ def error_response(status, message, kind="invalid_request_error"):
     return web.json_response({"error": {"message": message, "type": kind}}, status=status)
 
 
+def offered(acct=None):
+    """Models some account (or the pinned one) can serve right now."""
+    pool = [acct] if acct else accounts.known()
+    ready = {name for name in set(PROVIDER_OF.values()) if any(accounts.has_provider(a, name) for a in pool)}
+    if not ready:                    # passes not synced yet: keep the long-standing list
+        ready = {"anthropic", "openai"}
+    return [m for m in MODELS if PROVIDER_OF[m["family"]] in ready]
+
+
 async def models(request):
     if not authorized(request):
         return error_response(401, "Missing or wrong ManaBot gateway key.", "authentication_error")
     now = int(time.time())
+    acct = request.match_info.get("acct")
+    if acct in accounts.disabled():
+        acct = None
     return web.json_response({"object": "list", "data": [
         {"id": m["id"], "object": "model", "created": now, "owned_by": "mana", "name": m["name"], "family": m["family"],
          "context_length": m["context"], "max_output_tokens": m["max_output"],
          "reasoning_efforts": m["efforts"], "input_modalities": ["text", "image"] if m["image"] else ["text"]}
-        for m in MODELS]})
+        for m in offered(acct)]})
 
 
 async def health(request):
@@ -146,7 +181,7 @@ async def health(request):
 async def admin_stats(request):
     if not authorized(request):
         return error_response(401, "unauthorized", "authentication_error")
-    return web.json_response({**stats.data, "models_offered": [m["id"] for m in MODELS]})
+    return web.json_response({**stats.data, "models_offered": [m["id"] for m in offered()]})
 
 
 # ---------------- OpenAI passthrough ----------------
@@ -291,7 +326,7 @@ def to_anthropic(body, model):
     if messages and messages[0]["role"] != "user":
         messages.insert(0, {"role": "user", "content": [{"type": "text", "text": "(continue)"}]})
 
-    out = {"model": model["id"], "messages": messages}
+    out = {"model": model.get("upstream", model["id"]), "messages": messages}
     max_tokens = body.get("max_completion_tokens") or body.get("max_tokens") or 32000
     out["max_tokens"] = int(min(max_tokens, model["max_output"]))
     if system_parts:
@@ -326,10 +361,29 @@ def to_anthropic(body, model):
             effort = model["efforts"][-1]
         out["thinking"] = {"type": "adaptive"}
         out["output_config"] = {"effort": effort}
+    budget_thinking(out, model)
     stop = body.get("stop")
     if stop:
         out["stop_sequences"] = [stop] if isinstance(stop, str) else list(stop)[:4]
     return out
+
+
+def budget_thinking(payload, model):
+    """Claude 4.5 models have no adaptive thinking: turn {"type": "adaptive"} into a fixed budget below max_tokens."""
+    if not model.get("budget"):
+        return
+    payload["model"] = model.get("upstream", model["id"])
+    if (payload.get("thinking") or {}).get("type") == "adaptive":
+        budget = min(10000, int(payload.get("max_tokens") or 0) - 1024)
+        if budget >= 1024:
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget}
+        else:
+            payload.pop("thinking", None)
+        config = payload.get("output_config")
+        if isinstance(config, dict):
+            config.pop("effort", None)
+            if not config:
+                payload.pop("output_config", None)
 
 
 def usage_of(u):
@@ -491,6 +545,258 @@ async def end_stream_with_error(request, message, anthropic):
     return response
 
 
+# ---------------- Gemini translation ----------------
+
+GEMINI_FINISH = {"STOP": "stop", "MAX_TOKENS": "length", "SAFETY": "content_filter", "RECITATION": "content_filter",
+                 "BLOCKLIST": "content_filter", "PROHIBITED_CONTENT": "content_filter", "SPII": "content_filter",
+                 "MALFORMED_FUNCTION_CALL": "stop", "OTHER": "stop"}
+# Gemini 3 wants the thought signature of each function call back with it. The gateway keeps them by tool call id in
+# the thinking cache; a call it does not know (older chat, other model) gets Google's documented placeholder.
+GEMINI_SIG_KEY = "gemini-sig:"
+GEMINI_PLACEHOLDER_SIG = "skip_thought_signature_validator"
+
+
+def gemini_media(part):
+    url = (part.get("image_url") or {}).get("url") if isinstance(part.get("image_url"), dict) else part.get("image_url")
+    if not url:
+        return None
+    if url.startswith("data:"):
+        head, _, data = url.partition(",")
+        return {"inlineData": {"mimeType": head[5:].split(";")[0] or "image/png", "data": data}}
+    ext = url.split("?")[0].rsplit(".", 1)[-1].lower()
+    mime = {"png": "image/png", "gif": "image/gif", "webp": "image/webp"}.get(ext, "image/jpeg")
+    return {"fileData": {"mimeType": mime, "fileUri": url}}
+
+
+def gemini_user_parts(content):
+    if isinstance(content, str):
+        return [{"text": content}] if content else []
+    parts = []
+    for part in content or []:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") in ("text", "input_text") and part.get("text"):
+            parts.append({"text": part["text"]})
+        elif part.get("type") in ("image_url", "input_image"):
+            media = gemini_media(part)
+            if media:
+                parts.append(media)
+    return parts
+
+
+def to_gemini(body, model):
+    system_parts, contents, names = [], [], {}
+
+    def push(role, parts):
+        if not parts:
+            return
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(parts)
+        else:
+            contents.append({"role": role, "parts": list(parts)})
+
+    for msg in body.get("messages", []):
+        role = msg.get("role")
+        if role in ("system", "developer"):
+            t = text_of(msg.get("content"))
+            if t:
+                system_parts.append(t)
+        elif role == "user":
+            push("user", gemini_user_parts(msg.get("content")))
+        elif role == "tool":
+            content = msg.get("content")
+            parts = gemini_user_parts(content) if not isinstance(content, str) else []
+            text = content if isinstance(content, str) else "".join(p.get("text", "") for p in parts if "text" in p)
+            media = [p for p in parts if "text" not in p]
+            push("user", [{"functionResponse": {"name": names.get(msg.get("tool_call_id", ""), "tool"),
+                                                "response": {"content": text}}}] + media)
+        elif role == "assistant":
+            parts = []
+            t = text_of(msg.get("content"))
+            if t:
+                parts.append({"text": t})
+            for i, call in enumerate(msg.get("tool_calls") or []):
+                fn = call.get("function") or {}
+                names[call.get("id", "")] = fn.get("name", "")
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                    if not isinstance(args, dict):
+                        args = {"value": args}
+                except Exception:
+                    args = {"_raw": fn.get("arguments")}
+                part = {"functionCall": {"name": fn.get("name", ""), "args": args}}
+                sig = thinking.get(GEMINI_SIG_KEY + call.get("id", ""))
+                if sig or i == 0:
+                    part["thoughtSignature"] = sig or GEMINI_PLACEHOLDER_SIG
+                parts.append(part)
+            push("model", parts)
+    if contents and contents[0]["role"] != "user":
+        contents.insert(0, {"role": "user", "parts": [{"text": "(continue)"}]})
+
+    out = {"contents": contents}
+    if system_parts:
+        out["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+    config = {"maxOutputTokens": int(min(body.get("max_completion_tokens") or body.get("max_tokens") or model["max_output"],
+                                          model["max_output"]))}
+    for key, name in (("temperature", "temperature"), ("top_p", "topP")):
+        if body.get(key) is not None:
+            config[name] = body[key]
+    stop = body.get("stop")
+    if stop:
+        config["stopSequences"] = [stop] if isinstance(stop, str) else list(stop)[:5]
+    effort = body.get("reasoning_effort")
+    level = "low" if effort in ("none", "minimal") else effort if effort in model["efforts"] else "high" if effort else None
+    config["thinkingConfig"] = {"includeThoughts": True, **({"thinkingLevel": level} if level else {})}
+    out["generationConfig"] = config
+    decls = []
+    for tool in body.get("tools") or []:
+        fn = tool.get("function") if tool.get("type") == "function" else None
+        if fn and fn.get("name"):
+            decl = {"name": fn["name"], "description": fn.get("description", "")}
+            if fn.get("parameters"):
+                decl["parametersJsonSchema"] = fn["parameters"]
+            decls.append(decl)
+    if decls:
+        out["tools"] = [{"functionDeclarations": decls}]
+        choice = body.get("tool_choice")
+        if choice == "required":
+            out["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
+        elif choice == "none":
+            out["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
+        elif isinstance(choice, dict) and (choice.get("function") or {}).get("name"):
+            out["toolConfig"] = {"functionCallingConfig": {"mode": "ANY",
+                                                           "allowedFunctionNames": [choice["function"]["name"]]}}
+    return out
+
+
+def gemini_usage(u):
+    prompt = u.get("promptTokenCount", 0) or 0
+    completion = (u.get("candidatesTokenCount", 0) or 0) + (u.get("thoughtsTokenCount", 0) or 0)
+    cached = u.get("cachedContentTokenCount", 0) or 0
+    return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
+            "prompt_tokens_details": {"cached_tokens": cached}}
+
+
+def gemini_deltas(data, state):
+    """OpenAI deltas from one Gemini response (or stream chunk). state: tool call count, finish reason, usage."""
+    deltas = []
+    cand = (data.get("candidates") or [{}])[0]
+    for part in (cand.get("content") or {}).get("parts") or []:
+        if "functionCall" in part:
+            fc = part["functionCall"]
+            cid = "call_" + uuid.uuid4().hex[:24]
+            if part.get("thoughtSignature"):
+                thinking.put([GEMINI_SIG_KEY + cid], part["thoughtSignature"])
+            deltas.append({"tool_calls": [{"index": state["tools"], "id": cid, "type": "function",
+                                           "function": {"name": fc.get("name", ""),
+                                                        "arguments": json.dumps(fc.get("args") or {})}}]})
+            state["tools"] += 1
+        elif part.get("text"):
+            deltas.append({"reasoning_content": part["text"]} if part.get("thought") else {"content": part["text"]})
+    if cand.get("finishReason"):
+        state["finish"] = cand["finishReason"]
+    if data.get("usageMetadata"):
+        state["usage"] = data["usageMetadata"]
+    return deltas
+
+
+def gemini_finish(state):
+    if state["tools"]:
+        return "tool_calls"
+    return GEMINI_FINISH.get(state.get("finish") or "STOP", "stop")
+
+
+def gemini_error(data):
+    err = data.get("error") if isinstance(data, dict) else None
+    if isinstance(err, dict):
+        return err.get("message") or json.dumps(err)
+    if isinstance(data, dict) and data.get("detail"):
+        return str(data["detail"])
+    block = (data.get("promptFeedback") or {}).get("blockReason") if isinstance(data, dict) else None
+    return f"Gemini blocked the prompt ({block})" if block else None
+
+
+async def gemini_chat(request, body, model, session):
+    ge = accounts.provider("gemini")
+    payload = to_gemini(body, model)
+    stream = bool(body.get("stream"))
+    created = int(time.time())
+    cid = "chatcmpl-" + uuid.uuid4().hex[:24]
+    path = f"/models/{model['id']}:" + ("streamGenerateContent?alt=sse" if stream else "generateContent")
+    headers = {**ge.headers, "content-type": "application/json"}
+    state = {"tools": 0, "finish": None, "usage": {}}
+    async with session.post(ge.url + path, json=payload, headers=headers, allow_redirects=False) as upstream:
+        if upstream.status != 200:
+            text = await upstream.text()
+            stats.record(model["id"], False, error=text)
+            try:
+                message = gemini_error(json.loads(text)) or text
+            except Exception:
+                message = text
+            return error_response(upstream.status, message[:2000], "upstream_error")
+        if not stream:
+            data = await upstream.json()
+            message = {"role": "assistant", "content": None}
+            for d in gemini_deltas(data, state):
+                if "content" in d:
+                    message["content"] = (message["content"] or "") + d["content"]
+                elif "reasoning_content" in d:
+                    message["reasoning_content"] = message.get("reasoning_content", "") + d["reasoning_content"]
+                else:
+                    message.setdefault("tool_calls", []).append({k: v for k, v in d["tool_calls"][0].items() if k != "index"})
+            usage = gemini_usage(state["usage"])
+            stats.record(model["id"], True, usage["prompt_tokens"], usage["completion_tokens"], usage["prompt_tokens_details"]["cached_tokens"])
+            return web.json_response({"id": cid, "object": "chat.completion", "created": created, "model": model["id"],
+                                      "choices": [{"index": 0, "message": message, "finish_reason": gemini_finish(state)}],
+                                      "usage": usage})
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+        await response.prepare(request)
+        request["sse"] = response
+
+        async def send(delta, finish=None, usage=None):
+            chunk = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model["id"],
+                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            if usage is not None:
+                chunk["usage"] = usage
+            await response.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+
+        include_usage = bool((body.get("stream_options") or {}).get("include_usage"))
+        await send({"role": "assistant", "content": ""})
+        buffer, failed = b"", None
+        async for piece in upstream.content.iter_any():
+            buffer += piece
+            while b"\n" in buffer:
+                line, buffer = buffer.split(b"\n", 1)
+                line = line.rstrip(b"\r")
+                if not line.startswith(b"data:"):
+                    continue
+                try:
+                    data = json.loads(line[5:])
+                except Exception:
+                    continue
+                err = gemini_error(data) if not data.get("candidates") else None
+                if err:
+                    failed = err
+                    continue
+                for d in gemini_deltas(data, state):
+                    await send(d)
+        usage = gemini_usage(state["usage"])
+        if failed:
+            stats.record(model["id"], False, error=failed)
+            await send({"content": ""}, "stop")
+            await response.write(b"data: " + json.dumps({"error": {"message": failed, "type": "upstream_error"}}).encode() + b"\n\n")
+        else:
+            stats.record(model["id"], True, usage["prompt_tokens"], usage["completion_tokens"], usage["prompt_tokens_details"]["cached_tokens"])
+            await send({}, gemini_finish(state), None if include_usage else usage)
+        if include_usage:
+            chunk = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model["id"],
+                     "choices": [], "usage": usage}
+            await response.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+        await response.write(b"data: [DONE]\n\n")
+        await response.write_eof()
+        return response
+
+
 # ---------------- Anthropic Messages passthrough ----------------
 
 def anthropic_error(status, message, kind="invalid_request_error"):
@@ -520,6 +826,7 @@ async def messages(request):
     body["model"] = model_id
     if isinstance(body.get("max_tokens"), (int, float)):
         body["max_tokens"] = int(min(body["max_tokens"], model["max_output"]))
+    budget_thinking(body, model)
     an = accounts.provider("anthropic")
     headers = {**an.headers, "content-type": "application/json",
                "anthropic-version": request.headers.get("anthropic-version", "2023-06-01")}
@@ -583,6 +890,8 @@ async def chat(request):
     try:
         if model["family"] == "anthropic":
             return await anthropic_chat(request, body, model, session)
+        if model["family"] == "gemini":
+            return await gemini_chat(request, body, model, session)
         return await openai_chat(request, body, session)
     except (asyncio.CancelledError, ConnectionResetError):
         raise
@@ -598,10 +907,24 @@ def spread(handler):
     An out-of-credits or missing-pass answer is retried on the next account before anything reaches the client."""
     async def run(request):
         pinned = request.match_info.get("acct")
+        if pinned and pinned in accounts.disabled():     # switched off: use the spread instead
+            pinned = None
         if pinned and pinned not in accounts.known():
             return error_response(404, f"No Mana account '{pinned}' here. Known: " + ", ".join(accounts.known()))
         response = None
-        for acct in accounts.candidates(pinned):
+        provider_name = None
+        try:
+            model_id = str((await request.json()).get("model", "")).split("/")[-1]
+            family = (BY_ID.get(model_id) or {}).get("family")
+            provider_name = PROVIDER_OF.get(family) if family == "gemini" else None
+        except Exception:
+            pass
+        pool = accounts.candidates(pinned, provider_name)
+        if not pool:
+            return error_response(503, f"No active Mana account holds a '{provider_name}' pass yet: its helpers must "
+                                       f"mint 'router:{provider_name}' (hub setting HUB_ROUTER_PROVIDERS).", "upstream_error")
+        acct = pool[0]
+        for acct in pool:
             for attempt in (1, 2):
                 token = accounts.ACCOUNT.set(acct)
                 try:

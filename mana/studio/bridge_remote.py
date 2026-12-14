@@ -135,6 +135,15 @@ def last_ai(chat):
     return mid, txt, m.get("timestamp") or m.get("serverWriteTs") or 0
 
 
+def question_key(sid, txt):
+    """One ask per session question (14 Dec 2026): the id comes from the question itself (the reply's last paragraph,
+    lowercased, punctuation folded), not from the message id. A session that asks the same thing again in a new turn,
+    or a question that leaves the snapshot and comes back, keeps its id, so it is never shown or answered twice."""
+    paras = [p.strip() for p in re.split(r"\n\s*\n", txt or "") if p.strip()]
+    last = re.sub(r"\W+", " ", (paras[-1] if paras else (txt or ""))[-400:].lower()).strip()
+    return hashlib.sha1(("q:%s:%s" % (sid, last)).encode()).hexdigest()[:12]
+
+
 def pending_asks(rows, owners, carded, work=None):
     """Questions for Nima in agent-linked sessions: an unanswered decision page, or a finished reply that waits on him
     (status needs-you/blocked, an off-spec status, or 'working' whose reply ends by asking him). Not while the
@@ -167,9 +176,11 @@ def pending_asks(rows, owners, carded, work=None):
             tail = txt[-900:]
             if not (ASK_RE.search(tail) or "?" in tail[-400:]): continue
         if ts and (s.get("updatedAt") or 0) - ts > 15 * 60000: continue
-        fp = "q:%s:%s" % (sid, mid)
-        res.append(dict(base, ask=hashlib.sha1(fp.encode()).hexdigest()[:12], kind="question", status=st,
-                        messageId=mid, question=txt[-1800:]))
+        key = question_key(sid, txt)
+        done = s.get("askAnswered") if isinstance(s.get("askAnswered"), dict) else {}
+        # Never re-create an answered question: the same question again, or a reply that predates the answer.
+        if done.get("ask") == key or (ts and (done.get("at") or 0) >= ts): continue
+        res.append(dict(base, ask=key, kind="question", status=st, messageId=mid, question=txt[-1800:]))
     return res
 
 
@@ -321,7 +332,8 @@ def cmd_answer_ask(args):
             firebase.update(APP + "/data", {at + "/rounds/" + item["round"] + "/answers/a" + str(now): dict(record, sentAt=now, by=UID),
                                             at + "/updatedAt": now, "sessions/" + sid + "/decision": None})
         except Exception as e: record = {"recordError": str(e)[:200]}
-    firebase.update(APP + "/data/sessions/" + sid, {"status": "working", "lastUserAt": now, "updatedAt": now})
+    firebase.update(APP + "/data/sessions/" + sid, {"status": "working", "lastUserAt": now, "updatedAt": now,
+                                                    "askAnswered": {"ask": item["ask"], "kind": item["kind"], "at": now}})
     out({"result": "answered", "session": sid, "sent": body[:600], "messageId": getattr(h, "message_id", None) or "",
          "viaWake": bool(item.get("viaWake"))})
 

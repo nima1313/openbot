@@ -9,7 +9,7 @@ through the hub and calls it there. It reads Mana Studio and Mana Terminal and a
   bridge_remote.py answer-card <base64 JSON {card, decision: approve|reject}>
   bridge_remote.py answer-ask  <base64 JSON {ask, session, action: approve|reject|send|_text, text, values}>
       Relay Nima's press once. Results: answered | gone (no longer waiting; nothing sent) | refused | error.
-  bridge_remote.py projects | start | send | status | stop | probe <base64 JSON>
+  bridge_remote.py projects | start | set-model | handoff | send | status | stop | probe <base64 JSON>
       The mana_studio agent tool (src/main/mana/studio-tool.ts). OpenBot checks who may act on which session; this
       side only does the Studio work. Messages are sent under the calling agent's own name.
 
@@ -184,6 +184,19 @@ def pending_asks(rows, owners, carded, work=None):
     return res
 
 
+WORK_KEYS = ("state", "active", "agents", "jobs", "approvals", "pendingResults")
+
+
+def open_todos(row, n=8):
+    """The session's open todo items (Studio Plus todos), so an event carries them and nobody asks for status."""
+    t = (row or {}).get("todos") or {}
+    items = t.get("items") if isinstance(t, dict) and "items" in t else t
+    if isinstance(items, dict):
+        items = [items[k] for k in sorted(items, key=lambda k: int(k) if str(k).isdigit() else 10 ** 9)]
+    return [{"content": str(x.get("content"))[:200], "status": x.get("status")} for x in (items or [])
+            if isinstance(x, dict) and x.get("status") in ("pending", "in_progress")][:n]
+
+
 def receipt_kind(r):
     r = r.get("kind") if isinstance(r, dict) else r
     return None if r in (None, "", False) else str(r)[:200]
@@ -199,7 +212,10 @@ def session_states(rows, sids, work):
         res[sid] = {"title": s.get("title"), "status": s.get("status"), "starter": by if isinstance(by, str) else None, "summary": (s.get("summary") or "")[:600],
                     "updatedAt": s.get("updatedAt"), "createdAt": s.get("createdAt"), "archived": bool(s.get("archived")),
                     "receipt": receipt_kind(s.get("receipt")),
-                    "work": {k: w.get(k) for k in ("state", "active", "agents", "jobs", "approvals")}}
+                    "work": {k: w.get(k) for k in WORK_KEYS},
+                    # Everything a captain needs with the event itself (14 Dec 2026): no status call after a wake.
+                    "todos": open_todos(s), "model": s.get("model"), "effort": s.get("effort"),
+                    "lastQuiet": s.get("lastQuiet") if isinstance(s.get("lastQuiet"), dict) else None}
     return res
 
 
@@ -223,7 +239,7 @@ def snapshot(args, full, cache):
 
 def signature(snap):
     sess = {k: [v["status"], v["updatedAt"], v["work"].get("state"), v["work"].get("active"), v["work"].get("approvals"),
-                v["work"].get("jobs")] for k, v in snap["sessions"].items()}
+                v["work"].get("jobs"), v["work"].get("pendingResults")] for k, v in snap["sessions"].items()}
     cards = sorted(str(c["card"]) for c in snap["cards"])
     asks = sorted(str(x["ask"]) for x in snap["asks"])
     return hashlib.sha1(json.dumps([sess, cards, asks], sort_keys=True, default=str).encode()).hexdigest()[:16]
@@ -406,21 +422,28 @@ def send_as(sid, text, agent):
 
 
 def cmd_start(args):
-    """args: agent, project (slug in this account), title, brief, model, group (sidebar group name or None)."""
-    if not model_ok(args.get("model")):
-        return out({"ok": False, "error": "model %s is not allowed: use %s (default) or a lighter Sonnet/Haiku model" % (args.get("model"), CAPTAIN_MODEL)})
+    out(start_session(args))
+
+
+def start_session(args):
+    """args: agent, project (slug in this account), title, brief, model, effort, approval, group (sidebar group name or None)."""
+    model = args.get("model") or CAPTAIN_MODEL
+    effort = args.get("effort") or firebase.read(APP + "/data/config/defaultEffort") or "high"
+    if effort in GATED_EFFORT and not args.get("effort"): effort = "high"      # an account default never needs a card
+    gate = gate_check(model, effort, args.get("approval"))
+    if not gate["ok"]: return gate
     p = projects().get(args.get("project"))
     if not p:
-        return out({"ok": False, "error": "unknown project slug %r in this account" % args.get("project")})
+        return {"ok": False, "error": "unknown project slug %r in this account" % args.get("project")}
     now = int(time.time() * 1000)
     import random, string
     sid = "s" + b36(now) + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(4))
     agent, slug, d = args["agent"], p["slug"], p["dir"]
     row = {"id": sid, "title": args["title"] + " \u00b7 " + agent, "startedBy": agent, "titleAuto": False, "folder": slug, "dir": d,
-           "worktrees": {worktree_key(slug): {"name": slug, "dir": d}}, "status": "idle", "model": args["model"],
-           "effort": firebase.read(APP + "/data/config/defaultEffort") or "high",
+           "worktrees": {worktree_key(slug): {"name": slug, "dir": d}}, "status": "idle", "model": model, "effort": effort,
            "createdAt": now, "updatedAt": now, "metadata": {"type": "entry", "createdAt": now, "updatedAt": now}}
     if p["machine"]: row["machine"] = p["machine"]
+    if gate.get("approval"): row["modelApproval"] = gate["approval"]
     if args.get("group"):
         for gid, g in (firebase.read(APP + "/data/groups") or {}).items():
             if isinstance(g, dict) and g.get("name") == args["group"]:
@@ -429,8 +452,8 @@ def cmd_start(args):
     brief = ("CAPTAIN: %s (an OpenBot agent that started this session and will read your summary). Report with your "
              "normal status and summary.\n\n%s" % (agent, args["brief"]))
     sent = send_as(sid, brief, agent)
-    out({"ok": bool(sent.get("ok")), "session": sid, "project": slug, "machine": p["machine"] or CFG.get("device_label"),
-         "dir": d, "send": sent})
+    return {"ok": bool(sent.get("ok")), "session": sid, "project": slug, "machine": p["machine"] or CFG.get("device_label"),
+            "dir": d, "model": model, "effort": effort, "send": sent}
 
 
 CAPTAIN_MODEL = "anthropic/claude-opus-5-5"   # Nima's rule: captain sessions run at most on Opus 5.5
@@ -440,15 +463,108 @@ def model_ok(m):
     return m == CAPTAIN_MODEL or bool(re.fullmatch(r"anthropic/claude-(sonnet|haiku)-[0-9][0-9a-z.-]*", m or ""))
 
 
+# Model and effort gate (Nima, 14 Dec 2026). Same rules as Studio's model_gate.py: free = Haiku/Sonnet/Opus 5.5 at
+# low/medium/high; Fable, Astra and effort xhigh/max need Nima's yes, which OpenBot's mana_studio asks with a card in the
+# calling agent's chat and then passes here as approval {by: "nima", ref}. Anything else is refused.
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+GATED_EFFORT = ("xhigh", "max")
+GATED_MODEL = re.compile(r"fable|astra", re.I)
+FREE_MODELS = ("anthropic/claude-haiku-5-5", "anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5")
+
+
+def gate_check(model, effort, approval=None):
+    """{ok: True[, approval]} or {ok: False, error[, approval: "needed"]}."""
+    if effort is not None and effort not in EFFORTS:
+        return {"ok": False, "error": "effort must be one of " + ", ".join(EFFORTS)}
+    why = (["model " + model] if model and GATED_MODEL.search(model) else []) + (["effort " + effort] if effort in GATED_EFFORT else [])
+    if why:
+        if isinstance(approval, dict) and approval.get("by") == "nima":
+            return {"ok": True, "approval": {"model": model, "effort": effort, "by": "nima", "ref": str(approval.get("ref") or "")[:80],
+                                             "at": int(time.time() * 1000)}}
+        return {"ok": False, "approval": "needed", "error": "needs Nima's yes: " + " and ".join(why) +
+                " (Fable, Astra and effort above high need his approval)"}
+    if model not in FREE_MODELS:
+        return {"ok": False, "error": "model %s is not allowed: use %s" % (model, ", ".join(FREE_MODELS))}
+    if model == "anthropic/claude-haiku-5-5" and effort not in (None, "low", "medium", "high"):
+        return {"ok": False, "error": "Haiku takes effort low/medium/high"}
+    return {"ok": True}
+
+
+def row_gate_ok(row):
+    """A session's current model/effort may run: free, or gated with Nima's matching approval on the row."""
+    m, e = row.get("model") or CAPTAIN_MODEL, row.get("effort")
+    a = row.get("modelApproval") if isinstance(row.get("modelApproval"), dict) else {}
+    if a.get("by") in ("nima", "studio-ui") and a.get("model") == m and (a.get("effort") or None) == (e or None): return True
+    return gate_check(m, e)["ok"]
+
+
+def cmd_set_model(args):
+    """args: session, model?, effort?, approval? Applies from the session's next turn (a running turn keeps its own)."""
+    sid = args.get("session") or ""
+    row = firebase.read(APP + "/data/sessions/" + sid) or {}
+    if not row: return out({"ok": False, "error": "no such session in this account"})
+    if not args.get("model") and not args.get("effort"): return out({"ok": False, "error": "set_model needs model and/or effort"})
+    model = args.get("model") or row.get("model") or CAPTAIN_MODEL
+    effort = args.get("effort") or row.get("effort") or "high"
+    gate = gate_check(model, effort, args.get("approval"))
+    if not gate["ok"]: return out(gate)
+    patch = {"model": model, "effort": effort, "modelApproval": gate.get("approval"), "metadata/updatedAt": int(time.time() * 1000)}
+    firebase.update(APP + "/data/sessions/" + sid, patch)
+    out({"ok": True, "session": sid, "model": model, "effort": effort,
+         "from": {"model": row.get("model"), "effort": row.get("effort")}, "note": "applies from the next turn"})
+
+
+def handoff_brief(row, last_reply, brief, sid):
+    try:
+        import handoff                               # Studio's own builder (Studio release with handoff.py)
+        return handoff.build(row, last_reply, brief, sid)
+    except Exception:
+        lines = ['HANDOFF from session "%s" (%s). Continue from here; do not redo finished work.' % (row.get("title"), sid)]
+        for k in ("status", "summary", "receipt"):
+            if row.get(k): lines.append("Old %s: %s" % (k, str(row.get(k))[:300]))
+        lines += ["- [%s] %s" % (t["status"], t["content"]) for t in open_todos(row, 20)]
+        if last_reply: lines += ["Last reply of the old session (for context only):", str(last_reply)[-1500:]]
+        return "\n".join(lines + ["", "NEW JOB:", str(brief or "").strip() or "(continue the open todos above)"])
+
+
+def cmd_handoff(args):
+    """args: agent, session (the old one), brief (the new job), title?, model?, effort?, approval?, group?
+    One job per session: start a fresh session on the same project with a short handoff brief, then mark the old one
+    handed off (archived unless something of it still runs)."""
+    sid = args.get("session") or ""
+    old = firebase.read(APP + "/data/sessions/" + sid) or {}
+    if not old: return out({"ok": False, "error": "no such session in this account"})
+    if not old.get("folder") or old.get("folder") not in projects():
+        return out({"ok": False, "error": "the old session's project %r is not a project here" % old.get("folder")})
+    _mid, txt, _ts = last_ai(old["chatId"]) if old.get("chatId") else (None, "", 0)
+    title = args.get("title") or re.sub(r" \u00b7 [^\u00b7]+$", "", str(old.get("title") or "")) + " (cont.)"
+    new = start_session({"agent": args["agent"], "project": old["folder"], "title": title[:120],
+                         "brief": handoff_brief(old, txt or "", args.get("brief"), sid),
+                         "model": args.get("model") or old.get("model") or CAPTAIN_MODEL,
+                         "effort": args.get("effort") or old.get("effort"), "approval": args.get("approval"),
+                         "group": args.get("group")})
+    if not new.get("ok") or not new.get("session"): return out(new)
+    w = (api("GET", "/work").get("sessions") or {}).get(sid) or {}
+    running = w.get("state") == "running" or bool(w.get("active")) or bool(w.get("pendingResults"))
+    now = int(time.time() * 1000)
+    patch = {"handedOffTo": new["session"], "handedOffAt": now, "metadata/updatedAt": now}
+    if not running and not old.get("keep"):
+        patch.update(archived=True, archivedAt=now, archivedBy="handoff to " + new["session"])
+    firebase.update(APP + "/data/sessions/" + sid, patch)
+    out(dict(new, handedOffFrom=sid, oldArchived=bool(patch.get("archived"))))
+
+
 def cmd_send(args):
     sid = args.get("session") or ""
     row = firebase.read(APP + "/data/sessions/" + sid) or {}
     if not row:
         return out({"ok": False, "error": "no such session in this account"})
     note = None
-    if not model_ok(row.get("model")):   # an older session on a stronger model: move it down before it spends a query
-        firebase.update(APP + "/data/sessions/" + sid, {"model": CAPTAIN_MODEL})
-        note = "session model %s -> %s (captain sessions run at most on Opus 5.5)" % (row.get("model"), CAPTAIN_MODEL)
+    if not row_gate_ok(row):   # a session on a gated or unknown model without Nima's yes: move it down before it spends a query
+        eff = row.get("effort") if row.get("effort") not in GATED_EFFORT else "high"
+        mod = row.get("model") if gate_check(row.get("model") or CAPTAIN_MODEL, None)["ok"] else CAPTAIN_MODEL
+        firebase.update(APP + "/data/sessions/" + sid, {"model": mod, "effort": eff})
+        note = "session %s/%s -> %s/%s (Fable, Astra and effort above high need Nima's yes)" % (row.get("model"), row.get("effort"), mod, eff)
     res = send_as(sid, "CAPTAIN: %s\n\n%s" % (args["agent"], args["text"]), args["agent"])
     if note: res["note"] = note
     out(res)
@@ -474,7 +590,7 @@ def cmd_status(args):
     out({"ok": True, "title": s.get("title"), "status": s.get("status"), "summary": s.get("summary"), "receipt": rc,
          "receiptMissing": (not rc) and s.get("status") in ("idle", "review") and w.get("state") != "running",
          "updatedAt": s.get("updatedAt"), "model": s.get("model"),
-         "work": {k: w.get(k) for k in ("state", "active", "agents", "jobs", "approvals")},
+         "work": {k: w.get(k) for k in WORK_KEYS}, "effort": s.get("effort"), "todos": open_todos(s),
          "waitingForApproval": (w.get("approvals") or 0) > 0,
          "recent": recent(s["chatId"], int(args.get("last") or 3)) if s.get("chatId") else []})
 
@@ -514,7 +630,7 @@ def cmd_probe(args):
     except Exception:
         res["machine"] = row.get("machine") or CFG.get("device_label")
     w = (api("GET", "/work").get("sessions") or {}).get(sid) or {}
-    res["work"] = {k: w.get(k) for k in ("state", "active", "jobs", "agents", "approvals")}
+    res["work"] = {k: w.get(k) for k in WORK_KEYS}
     if row.get("chatId"):
         meta = firebase.read(UID + "/chats-metadata/" + row["chatId"]) or {}
         ms = firebase.read(UID + "/chats/" + row["chatId"] + "/messages", shallow=True) or {}
@@ -533,7 +649,7 @@ def main():
     cmd = sys.argv[1]
     args = json.loads(base64.b64decode(sys.argv[2]).decode()) if len(sys.argv) > 2 else {}
     {"watch": cmd_watch, "answer-card": cmd_answer_card, "answer-ask": cmd_answer_ask, "projects": cmd_projects,
-     "start": cmd_start, "send": cmd_send, "status": cmd_status, "stop": cmd_stop, "probe": cmd_probe, "usage": cmd_usage}[cmd](args)
+     "start": cmd_start, "set-model": cmd_set_model, "handoff": cmd_handoff, "send": cmd_send, "status": cmd_status, "stop": cmd_stop, "probe": cmd_probe, "usage": cmd_usage}[cmd](args)
 
 
 if __name__ == "__main__":

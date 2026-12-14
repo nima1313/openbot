@@ -51,6 +51,15 @@ const EVENTS_ROUTINE_INSTRUCTION = [
 const REMOTE_DIR = "/workspace/.manabot-bridge";
 const WATCH_SECONDS = 240;
 const STUCK_MS = 15 * 60_000;
+/**
+ * Cost (14 Dec 2026, nima2 spent $18 in 32 h; 325 wakes, most for nothing): a wake waits until the session has kept the
+ * same state for SETTLE_MS (a question card that follows "blocked" a few seconds later makes it moot; a new turn
+ * replaces a "finished" with a newer result), and one session wakes its owner at most once per GAP_MS. A change never
+ * waits longer than MAX_WAIT_MS.
+ */
+const SETTLE_MS = 2 * 60_000;
+const GAP_MS = 10 * 60_000;
+const MAX_WAIT_MS = 30 * 60_000;
 
 export interface BridgeAgent {
   id: string;
@@ -141,6 +150,19 @@ const bridgeStateSchema = z.object({
   finished: z.record(z.string(), z.union([z.number(), z.string()])).catch({}),
   attention: z.record(z.string(), z.string()).catch({}),
   shown: z.record(z.string(), shownSchema).catch({}),
+  /** Per session: a wake that waits to settle (see SETTLE_MS) and when the session last woke its owner. */
+  pending: z
+    .record(
+      z.string(),
+      z.object({
+        event: z.enum(["finished", "needs-attention"]),
+        mark: z.string(),
+        since: z.number(),
+        first: z.number(),
+      }),
+    )
+    .catch({}),
+  lastWake: z.record(z.string(), z.number()).catch({}),
 });
 type BridgeState = z.infer<typeof bridgeStateSchema>;
 
@@ -529,13 +551,19 @@ export class StudioBridge {
         this.#state.finished[sid] = finished ? print : "";
         const changed = typeof known === "number" && updated > known;
         if (!(finished && changed)) continue;
+        this.#state.finished[sid] = ""; // a new result since the old state file: wake for it (after it settles)
       }
       if (finished) {
         if (this.#state.finished[sid] !== print || typeof known === "number") {
+          if (!(updated > (state.createdAt ?? 0) + 5000)) {
+            this.#state.finished[sid] = print;
+            continue;
+          }
+          if (!this.#settled(sid, "finished", print)) continue;
           this.#state.finished[sid] = print;
           delete this.#state.attention[sid];
-          if (updated > (state.createdAt ?? 0) + 5000) await this.#wake(agent, account, sid, "finished", state, live);
-        }
+          await this.#wake(agent, account, sid, "finished", state, live);
+        } else if (this.#state.pending?.[sid]?.event === "finished") delete this.#state.pending[sid];
         continue;
       }
       const why: string[] = [];
@@ -545,12 +573,34 @@ export class StudioBridge {
         why.push("no progress for 15+ min");
       // Once per real change: the reason and the session's summary, not its update time (it changes on every write).
       const mark = why.length ? `${why.join("|")}#${hashText(state.summary ?? "")}` : "";
-      if (mark && this.#state.attention[sid] !== mark)
-        await this.#wake(agent, account, sid, "needs-attention", state, live, why);
-      if (mark) this.#state.attention[sid] = mark;
-      else delete this.#state.attention[sid];
+      if (mark && this.#state.attention[sid] !== mark) {
+        if (this.#settled(sid, "needs-attention", mark)) {
+          await this.#wake(agent, account, sid, "needs-attention", state, live, why);
+          this.#state.attention[sid] = mark;
+        }
+      } else if (this.#state.pending?.[sid]?.event === "needs-attention") delete this.#state.pending[sid];
+      if (!mark) delete this.#state.attention[sid];
     }
     this.#save();
+  }
+
+  /**
+   * True when a wake for this change may go now: the same change was seen SETTLE_MS ago and the session's last wake is
+   * GAP_MS old; or the first change of this kind has waited MAX_WAIT_MS. Otherwise it stays pending (kept in state).
+   */
+  #settled(sid: string, event: "finished" | "needs-attention", mark: string): boolean {
+    const now = this.#now();
+    this.#state.pending ??= {};
+    this.#state.lastWake ??= {};
+    const was = this.#state.pending[sid];
+    const first = was && was.event === event ? was.first : now;
+    const since = was && was.event === event && was.mark === mark ? was.since : now;
+    this.#state.pending[sid] = { event, mark, since, first };
+    const calm = now - since >= SETTLE_MS && now - (this.#state.lastWake[sid] ?? 0) >= GAP_MS;
+    if (!calm && now - first < MAX_WAIT_MS) return false;
+    delete this.#state.pending[sid];
+    this.#state.lastWake[sid] = now;
+    return true;
   }
 
   /** Shown already: live cards always count; a card only logged in shadow mode is shown for real once live. */
@@ -597,7 +647,7 @@ export class StudioBridge {
     try {
       return bridgeStateSchema.parse(JSON.parse(readFileSync(join(this.#dir, "state.json"), "utf8")));
     } catch {
-      return { boot: 0, finished: {}, attention: {}, shown: {} };
+      return { boot: 0, finished: {}, attention: {}, shown: {}, pending: {}, lastWake: {} };
     }
   }
 

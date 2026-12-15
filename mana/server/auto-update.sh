@@ -63,7 +63,7 @@ publish_logs() {
 }
 fail() { publish_logs; record result="$1" message="$2" failed.target="$target" failed.message="$2"; notify "$3" "$4"; echo "[auto-update] $1: $2"; exit 1; }
 
-latest=$(curl -fsS -m 30 -x $P https://api.github.com/repos/nightly-labs/openbot/releases/latest |
+latest=$(curl -fsSL -m 30 -x $P https://api.github.com/repos/openbot-hub/openbot/releases/latest |
   python3 -c 'import json,sys;print(json.load(sys.stdin)["tag_name"].lstrip("v"))') ||
   { record result=error message="OpenBot release check failed"; exit 1; }
 fork=$(https_proxy=$P git ls-remote "$FORK" refs/heads/manabot | cut -f1)

@@ -219,6 +219,23 @@ def session_states(rows, sids, work):
     return res
 
 
+JEV_FRESH_MS = 10 * 60000
+
+
+def jev_questions():
+    """Studio's open "does this green result need a model turn?" questions (background_work.jev_gate), newest 10."""
+    node = firebase.read(APP + "/background-work/jev") or {}
+    now = int(time.time() * 1000)
+    out = []
+    for qid, q in (node.items() if isinstance(node, dict) else []):
+        if not isinstance(q, dict) or q.get("verdict") or q.get("doneAt"): continue
+        if now - (q.get("askedAt") or 0) > JEV_FRESH_MS: continue
+        out.append({"id": qid, "session": q.get("session") or "", "askedAt": q.get("askedAt") or 0,
+                    "result": str(q.get("result") or "")[-4000:], "sessionTitle": str(q.get("sessionTitle") or "")[:120],
+                    "sessionStatus": str(q.get("sessionStatus") or "")[:40], "sessionSummary": str(q.get("sessionSummary") or "")[:600]})
+    return sorted(out, key=lambda q: q["askedAt"])[-10:]
+
+
 def snapshot(args, full, cache):
     """full: read every session row (finds new owners and open questions); else only the rows agents own, like the
     earlier watcher, so a look every 3 s stays cheap."""
@@ -233,8 +250,11 @@ def snapshot(args, full, cache):
     cards = pending_cards(rows, owners)
     if full:
         cache["asks"] = pending_asks(rows, owners, set(card_owners().values()), work)
-    return {"sessions": session_states(rows, sorted(report), work), "cards": cards, "asks": cache.get("asks") or [],
+    snap = {"sessions": session_states(rows, sorted(report), work), "cards": cards, "asks": cache.get("asks") or [],
             "owners": owners}
+    if args.get("jev"):
+        snap["jev"] = jev_questions()
+    return snap
 
 
 def signature(snap):
@@ -242,12 +262,16 @@ def signature(snap):
                 v["work"].get("jobs"), v["work"].get("pendingResults")] for k, v in snap["sessions"].items()}
     cards = sorted(str(c["card"]) for c in snap["cards"])
     asks = sorted(str(x["ask"]) for x in snap["asks"])
-    return hashlib.sha1(json.dumps([sess, cards, asks], sort_keys=True, default=str).encode()).hexdigest()[:16]
+    jev = sorted(str(x["id"]) for x in snap.get("jev") or [])
+    return hashlib.sha1(json.dumps([sess, cards, asks] + ([jev] if jev else []), sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
 def cmd_watch(args):
     since, limit = args.get("since") or "-", float(args.get("max") or 240)
     t0, n, cache = time.time(), 0, {}
+    if args.get("jev"):                                   # the live bridge answers Studio's Jev questions: Studio may ask
+        try: firebase.update(APP + "/background-work", {"jevAlive": int(time.time() * 1000)}, track_history=False)
+        except Exception: pass
     while True:
         snap = snapshot(args, n % 4 == 0, cache)          # every 4th look reads everything (open questions, new owners)
         sig = signature(snap)
@@ -256,6 +280,22 @@ def cmd_watch(args):
             return
         n += 1
         time.sleep(3)
+
+
+def cmd_jev_verdict(args):
+    """The bridge's answer to a Studio Jev question: verdict turn|skip and Jev's P(nothing)."""
+    qid, verdict = str(args.get("id") or ""), args.get("verdict")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", qid) or verdict not in ("turn", "skip"):
+        out({"ok": False, "error": "bad id or verdict"}); return
+    q = firebase.read(APP + "/background-work/jev/" + qid)
+    if not isinstance(q, dict):
+        out({"ok": False, "error": "no such question"}); return
+    if q.get("verdict") or q.get("doneAt"):
+        out({"ok": True, "already": q.get("verdict") or "done"}); return
+    p = args.get("p")
+    firebase.update(APP + "/background-work/jev/" + qid, {"verdict": verdict, "p": p if isinstance(p, (int, float)) else None,
+                                                          "by": "jev", "at": int(time.time() * 1000)}, track_history=False)
+    out({"ok": True, "verdict": verdict})
 
 
 def cmd_answer_card(args):
@@ -649,7 +689,8 @@ def main():
     cmd = sys.argv[1]
     args = json.loads(base64.b64decode(sys.argv[2]).decode()) if len(sys.argv) > 2 else {}
     {"watch": cmd_watch, "answer-card": cmd_answer_card, "answer-ask": cmd_answer_ask, "projects": cmd_projects,
-     "start": cmd_start, "set-model": cmd_set_model, "handoff": cmd_handoff, "send": cmd_send, "status": cmd_status, "stop": cmd_stop, "probe": cmd_probe, "usage": cmd_usage}[cmd](args)
+     "start": cmd_start, "set-model": cmd_set_model, "handoff": cmd_handoff, "send": cmd_send, "status": cmd_status, "stop": cmd_stop, "probe": cmd_probe, "usage": cmd_usage,
+     "jev-verdict": cmd_jev_verdict}[cmd](args)
 
 
 if __name__ == "__main__":

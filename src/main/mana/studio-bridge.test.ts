@@ -10,7 +10,12 @@ const AGENTS = [
   { id: "a-sajad", name: "Mana: Sajad" },
 ];
 
-function setup(mode: "live" | "shadow" | null, routing: Record<string, string> = {}, state?: object) {
+function setup(
+  mode: "live" | "shadow" | null,
+  routing: Record<string, string> = {},
+  state?: object,
+  nothingChance: (s: Record<string, string>) => Promise<number | null> = async () => null,
+) {
   const home = mkdtempSync(join(tmpdir(), "mana-bridge-"));
   mkdirSync(join(home, "mana-bridge"), { recursive: true });
   mkdirSync(join(home, "home/OpenBot/Shared/studio"), { recursive: true });
@@ -38,11 +43,42 @@ function setup(mode: "live" | "shadow" | null, routing: Record<string, string> =
       shells.push({ account, cmd });
       if (cmd.startsWith("cat ")) return { code: 0, stdout: "", stderr: "" };
       if (cmd.startsWith("mkdir")) return { code: 0, stdout: "ok\n", stderr: "" };
+      if (cmd.includes("bridge_remote.py status "))
+        return {
+          code: 0,
+          stdout: `${JSON.stringify({ ok: true, receipt: { kind: "pr", pr: 7 }, receiptMissing: false, waitingForApproval: false, work: { state: "complete" }, recent: [{ text: "Merged #7, CI green." }] })}\n`,
+          stderr: "",
+        };
       return { code: 0, stdout: '{"result": "answered"}\n', stderr: "" };
     },
   };
-  const bridge = new StudioBridge({ hub, host, home, log: () => {}, now: () => clock });
-  return { bridge, posted, closed, woken, shells, home, tick: (ms: number) => (clock += ms), now: () => clock };
+  const lines: string[] = [];
+  const bridge = new StudioBridge({
+    hub,
+    host,
+    home,
+    log: (line) => lines.push(line),
+    now: () => clock,
+    nothingChance,
+  });
+  /** Handle a snapshot as the live loop would over time: now and again after the settle time and wake gap passed. */
+  const settle = async (account: Parameters<StudioBridge["handle"]>[0], s: Snapshot) => {
+    await bridge.handle(account, s);
+    clock += 11 * 60_000;
+    await bridge.handle(account, s);
+  };
+  return {
+    bridge,
+    posted,
+    closed,
+    woken,
+    shells,
+    home,
+    settle,
+    lines,
+    tick: (ms: number) => (clock += ms),
+    now: () => clock,
+  };
 }
 
 const snap = (part: Partial<Snapshot>): Snapshot => ({
@@ -138,14 +174,11 @@ describe("Mana Studio bridge", () => {
       work: { state: "complete", active: 0 },
     });
     const owners = { s1: ["Trace Engineer"], s2: ["Trace Engineer"] };
-    await t.bridge.handle(
-      "nima",
-      snap({ owners, sessions: { s1: state("working", 10_000), s2: state("working", 10_000) } }),
-    );
+    await t.settle("nima", snap({ owners, sessions: { s1: state("working", 10_000), s2: state("working", 10_000) } }));
     expect(t.woken).toHaveLength(0);
-    await t.bridge.handle("nima", snap({ owners, sessions: { s1: state("idle", 20_000), s2: state("idle", 20_000) } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: state("idle", 20_000), s2: state("idle", 20_000) } }));
     expect(t.woken.map((w) => w.payload.session)).toEqual(["s1"]);
-    await t.bridge.handle("nima", snap({ owners, sessions: { s1: state("idle", 20_000) } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: state("idle", 20_000) } }));
     expect(t.woken).toHaveLength(1);
   });
 
@@ -153,9 +186,9 @@ describe("Mana Studio bridge", () => {
     const t = setup("live");
     const owners = { s1: ["Trace Engineer"] };
     const s = (status: string) => ({ status, updatedAt: 5, createdAt: 1, summary: "x", work: { state: "complete" } });
-    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("working") } }));
-    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("blocked") } }));
-    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("blocked") } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: s("working") } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: s("blocked") } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: s("blocked") } }));
     expect(t.woken).toHaveLength(1);
     expect(t.woken[0]?.payload).toMatchObject({ event: "needs-attention", why: ["status blocked"] });
   });
@@ -182,28 +215,22 @@ describe("Mana Studio bridge", () => {
     const turn = { state: "running", active: 1, agents: 1, jobs: 0 };
     const ciOnly = { state: "running", active: 1, agents: 0, jobs: 1 };
     const quiet = { state: "complete", active: 0, agents: 0, jobs: 0 };
-    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("working", 10_000, turn, "", "") } }));
+    await t.settle("sajad", snap({ owners, sessions: { s1: s("working", 10_000, turn, "", "") } }));
     // receipt and "review" written mid-turn: not finished yet
-    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("review", 20_000, turn) } }));
+    await t.settle("sajad", snap({ owners, sessions: { s1: s("review", 20_000, turn) } }));
     expect(t.woken).toHaveLength(0);
     // the turn ends; only the CI watcher job runs: finished, once
-    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("review", 30_000, ciOnly) } }));
+    await t.settle("sajad", snap({ owners, sessions: { s1: s("review", 30_000, ciOnly) } }));
     expect(t.woken.map((w) => w.payload.event)).toEqual(["finished"]);
     // later writes with nothing new (job updates, review -> idle, job done): no more wakes
-    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("review", 31_000, ciOnly) } }));
-    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("idle", 32_000, ciOnly) } }));
-    await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("idle", 40_000, quiet) } }));
+    await t.settle("sajad", snap({ owners, sessions: { s1: s("review", 31_000, ciOnly) } }));
+    await t.settle("sajad", snap({ owners, sessions: { s1: s("idle", 32_000, ciOnly) } }));
+    await t.settle("sajad", snap({ owners, sessions: { s1: s("idle", 40_000, quiet) } }));
     expect(t.woken).toHaveLength(1);
     // a new turn with a new result: one more wake
     await t.bridge.handle("sajad", snap({ owners, sessions: { s1: s("working", 50_000, turn) } }));
-    await t.bridge.handle(
-      "sajad",
-      snap({ owners, sessions: { s1: s("idle", 60_000, quiet, "#80 merged, CI green") } }),
-    );
-    await t.bridge.handle(
-      "sajad",
-      snap({ owners, sessions: { s1: s("idle", 61_000, quiet, "#80 merged, CI green") } }),
-    );
+    await t.settle("sajad", snap({ owners, sessions: { s1: s("idle", 60_000, quiet, "#80 merged, CI green") } }));
+    await t.settle("sajad", snap({ owners, sessions: { s1: s("idle", 61_000, quiet, "#80 merged, CI green") } }));
     expect(t.woken.map((w) => w.payload.summary)).toEqual(["PRs #80/#81 open, CI running", "#80 merged, CI green"]);
   });
 
@@ -217,11 +244,11 @@ describe("Mana Studio bridge", () => {
       summary,
       work: { state: "complete", active: 0, agents: 0, jobs: 0 },
     });
-    await t.bridge.handle("nima", snap({ owners, sessions: { s1: { ...s(5_000, "x"), status: "working" } } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: { ...s(5_000, "x"), status: "working" } } }));
     for (const at of [10_000, 11_000, 12_000, 13_000, 14_000])
-      await t.bridge.handle("nima", snap({ owners, sessions: { s1: s(at, "needs the DigiPay takes") } }));
+      await t.settle("nima", snap({ owners, sessions: { s1: s(at, "needs the DigiPay takes") } }));
     expect(t.woken).toHaveLength(1);
-    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s(20_000, "needs a deploy yes") } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: s(20_000, "needs a deploy yes") } }));
     expect(t.woken.map((w) => w.payload.event)).toEqual(["needs-attention", "needs-attention"]);
   });
 
@@ -235,9 +262,128 @@ describe("Mana Studio bridge", () => {
       summary: "ok",
       work: { state: "complete", agents: 0 },
     });
-    await t.bridge.handle("nima", snap({ owners, sessions: { s1: done(30_000), s2: done(45_000) } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: done(30_000), s2: done(45_000) } }));
     expect(t.woken.map((w) => w.payload.session)).toEqual(["s2"]);
-    await t.bridge.handle("nima", snap({ owners, sessions: { s1: done(31_000), s2: done(46_000) } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: done(31_000), s2: done(46_000) } }));
     expect(t.woken).toHaveLength(1);
+  });
+  it("does not wake for blocked when its question card follows within the settle time (14 Dec cost)", async () => {
+    const t = setup("live");
+    const owners = { s1: ["Trace Engineer"] };
+    const s = (status: string) => ({ status, updatedAt: 5, createdAt: 1, summary: "x", work: { state: "complete" } });
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("working") } }));
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("blocked") } }));
+    t.tick(20_000);
+    const asks = [{ ask: "q1", session: "s1", kind: "question", owners: ["Trace Engineer"], question: "Go ahead?" }];
+    await t.bridge.handle("nima", snap({ owners, asks, sessions: { s1: s("blocked") } }));
+    t.tick(5 * 60_000);
+    await t.bridge.handle("nima", snap({ owners, asks, sessions: { s1: s("blocked") } }));
+    expect(t.woken).toHaveLength(0);
+  });
+
+  it("wakes once with the latest result when short turns keep finishing (14 Dec smxm9p2x23i4q: 25 wakes)", async () => {
+    const t = setup("live");
+    const owners = { s1: ["Trace Engineer"] };
+    const s = (status: string, summary: string, agents: number) => ({
+      status,
+      updatedAt: t.now(),
+      createdAt: 1,
+      summary,
+      receipt: "pr",
+      work: { state: agents ? "running" : "complete", active: agents, agents, jobs: 0 },
+    });
+    for (let i = 1; i <= 6; i += 1) {
+      await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("working", `CI run ${i}`, 1) } }));
+      t.tick(30_000);
+      await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("review", `CI run ${i} green`, 0) } }));
+      t.tick(60_000);
+    }
+    expect(t.woken).toHaveLength(0);
+    t.tick(3 * 60_000);
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("review", "CI run 6 green", 0) } }));
+    expect(t.woken.map((w) => w.payload.summary)).toEqual(["CI run 6 green"]);
+    // a new result right after a wake waits for the gap
+    t.tick(60_000);
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("review", "merged", 0) } }));
+    t.tick(3 * 60_000);
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("review", "merged", 0) } }));
+    expect(t.woken).toHaveLength(1);
+    t.tick(7 * 60_000);
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("review", "merged", 0) } }));
+    expect(t.woken.map((w) => w.payload.summary)).toEqual(["CI run 6 green", "merged"]);
+  });
+
+  it("never holds a result back longer than 30 minutes", async () => {
+    const t = setup("live");
+    const owners = { s1: ["Trace Engineer"] };
+    const s = (summary: string, agents: number) => ({
+      status: agents ? "working" : "review",
+      updatedAt: t.now(),
+      createdAt: 1,
+      summary,
+      work: { state: agents ? "running" : "complete", active: agents, agents, jobs: 0 },
+    });
+    for (let i = 0; i < 40; i += 1) {
+      await t.bridge.handle("nima", snap({ owners, sessions: { s1: s(`step ${i}`, i % 2) } }));
+      t.tick(60_000);
+    }
+    expect(t.woken).toHaveLength(1);
+  });
+  it("asks Jev before a wake and drops it only when Jev is sure and nobody waits on Nima (14 Dec cost)", async () => {
+    const asked: Record<string, string>[] = [];
+    const t = setup("live", {}, undefined, async (s) => {
+      asked.push(s);
+      return s.summary.startsWith("unsure") ? 0.6 : s.summary.startsWith("down") ? null : 0.97;
+    });
+    const owners = { s1: ["Trace Engineer"], s2: ["Trace Engineer"], s3: ["Trace Engineer"], s4: ["Trace Engineer"] };
+    const s = (status: string, summary: string) => ({
+      status,
+      updatedAt: 50_000,
+      createdAt: 1,
+      summary,
+      work: { state: "complete", active: 0, agents: 0, jobs: 0 },
+    });
+    const sessions = {
+      s1: s("idle", "CI still running on #120, nothing new"),
+      s2: s("blocked", "CI still running on #120"),
+      s3: s("idle", "PR #31 green, ready for Nima's merge OK"),
+      s4: s("idle", "unsure: report written"),
+    };
+    await t.bridge.handle(
+      "nima",
+      snap({ owners, sessions: Object.fromEntries(Object.keys(sessions).map((k) => [k, s("working", "x")])) }),
+    );
+    await t.settle("nima", snap({ owners, sessions }));
+    // s1 dropped (Jev 0.97); s2 waits on a person and s3 mentions Nima: never asked; s4: Jev unsure -> wake
+    expect(t.woken.map((w) => w.payload.session).sort()).toEqual(["s2", "s3", "s4"]);
+    expect(asked.map((a) => a.summary).sort()).toEqual([
+      "CI still running on #120, nothing new",
+      "unsure: report written",
+    ]);
+    expect(t.lines.some((line) => line.includes("jev-skip finished s1"))).toBe(true);
+    // Jev down: wake as before
+    await t.settle("nima", snap({ owners, sessions: { s1: s("idle", "down: merged #120") } }));
+    expect(t.woken.map((w) => w.payload.session)).toContain("s1");
+  });
+  it("puts the session's result in a finished wake so the captain needs no status call (14 Dec cost)", async () => {
+    const t = setup("live");
+    const owners = { s1: ["Trace Engineer"] };
+    const s = (status: string) => ({
+      status,
+      updatedAt: 50_000,
+      createdAt: 1,
+      summary: "Merged #7",
+      work: { state: "complete", active: 0, agents: 0, jobs: 0 },
+    });
+    await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("working") } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: s("idle") } }));
+    expect(t.woken).toHaveLength(1);
+    expect(t.woken[0]?.payload.result).toEqual({
+      receipt: { kind: "pr", pr: 7 },
+      receiptMissing: false,
+      waitingForApproval: false,
+      work: { state: "complete" },
+      lastMessage: "Merged #7, CI green.",
+    });
   });
 });

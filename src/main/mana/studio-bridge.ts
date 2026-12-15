@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import type { UiBlockSpec } from "@openbot/contracts/ui-blocks";
 import { z } from "zod";
 import REMOTE_SOURCE from "../../../mana/studio/bridge_remote.py?raw";
+import { CAPTAIN_ACTS, jevAsk } from "./jev";
 import type { ManaHub } from "./mana-hub";
 import {
   ASK_NO,
@@ -43,14 +44,26 @@ export const ACCOUNT_AGENT_NAMES: Record<ManaAccount, string> = {
 export const EVENTS_ROUTINE_NAME = "Mana Studio events";
 const EVENTS_ROUTINE_INSTRUCTION = [
   "A Mana Studio session you own changed. OpenBot's Mana bridge sent this; no agent relayed it.",
-  "Read the event below. finished: check the session's result (studio.py status) and report it to Nima the way your",
-  "task asked, or continue your plan. needs-attention: tell Nima what the session needs, in one or two lines.",
+  "Read the event below. finished: the event carries the session's result (summary, receipt and its last message);",
+  "report it to Nima the way your task asked, or continue your plan. Call mana_studio status only when something you",
+  "need is not in the event. needs-attention: tell Nima what the session needs, in one or two lines.",
   "Questions and permission cards for Nima already show as cards in your chat: never answer them yourself.",
   "Do not poll or sleep; you are woken again when something changes.",
 ].join(" ");
 const REMOTE_DIR = "/workspace/.manabot-bridge";
 const WATCH_SECONDS = 240;
 const STUCK_MS = 15 * 60_000;
+/**
+ * Cost (14 Dec 2026, nima2 spent $18 in 32 h; 325 wakes, most for nothing): a wake waits until the session has kept the
+ * same state for SETTLE_MS (a question card that follows "blocked" a few seconds later makes it moot; a new turn
+ * replaces a "finished" with a newer result), and one session wakes its owner at most once per GAP_MS. A change never
+ * waits longer than MAX_WAIT_MS.
+ */
+const SETTLE_MS = 2 * 60_000;
+/** Jev must be this sure that the captain would do nothing before a wake is dropped (replay of 13-14 Dec). */
+const JEV_SKIP_AT = 0.9;
+const GAP_MS = 10 * 60_000;
+const MAX_WAIT_MS = 30 * 60_000;
 
 export interface BridgeAgent {
   id: string;
@@ -141,6 +154,21 @@ const bridgeStateSchema = z.object({
   finished: z.record(z.string(), z.union([z.number(), z.string()])).catch({}),
   attention: z.record(z.string(), z.string()).catch({}),
   shown: z.record(z.string(), shownSchema).catch({}),
+  /** Per session: a wake that waits to settle (see SETTLE_MS) and when the session last woke its owner. */
+  pending: z
+    .record(
+      z.string(),
+      z.object({
+        event: z.enum(["finished", "needs-attention"]),
+        mark: z.string(),
+        since: z.number(),
+        first: z.number(),
+      }),
+    )
+    .catch({}),
+  lastWake: z.record(z.string(), z.number()).catch({}),
+  /** Per session: the last event its owner saw or Jev judged (for Jev's "repeats what it saw"). */
+  told: z.record(z.string(), z.string()).catch({}),
 });
 type BridgeState = z.infer<typeof bridgeStateSchema>;
 
@@ -150,6 +178,25 @@ export interface StudioBridgeOptions {
   home?: string;
   log?: (line: string) => void;
   now?: () => number;
+  /** P(the captain will do nothing with this event), or null when unknown. Default: Jev (jev.ts). */
+  nothingChance?: (state: Record<string, string>) => Promise<number | null>;
+}
+
+const statusResultSchema = z.object({
+  ok: z.boolean().catch(false),
+  receipt: z.unknown().optional(),
+  receiptMissing: z.boolean().catch(false),
+  waitingForApproval: z.boolean().catch(false),
+  work: z.record(z.string(), z.unknown()).catch({}),
+  recent: z.array(z.object({ text: z.string().catch("") })).catch([]),
+});
+
+interface SessionResult {
+  receipt: unknown;
+  receiptMissing: boolean;
+  waitingForApproval: boolean;
+  work: z.infer<typeof statusResultSchema>["work"];
+  lastMessage?: string;
 }
 
 const FINISHED = new Set(["idle", "review", "done"]);
@@ -176,6 +223,7 @@ export class StudioBridge {
   readonly #seen = new Map<string, SessionState & { account: ManaAccount; owners: string[] }>();
   readonly #now: () => number;
   readonly #log: (line: string) => void;
+  readonly #nothingChance: (state: Record<string, string>) => Promise<number | null>;
   readonly #uploaded = new Map<ManaAccount, string>();
   readonly #remoteHash = createHash("sha1").update(REMOTE_SOURCE).digest("hex").slice(0, 12);
   #state: BridgeState;
@@ -189,6 +237,8 @@ export class StudioBridge {
     this.#routing = join(home, "home/OpenBot/Shared/studio/session-accounts.json");
     this.#ownersFile = join(this.#dir, "owners.json");
     this.#now = options.now ?? Date.now;
+    this.#nothingChance =
+      options.nothingChance ?? (async (state) => (await jevAsk(home, state, CAPTAIN_ACTS))?.nothing ?? null);
     mkdirSync(this.#dir, { recursive: true });
     const file = join(this.#dir, "bridge.log");
     this.#log =
@@ -529,13 +579,19 @@ export class StudioBridge {
         this.#state.finished[sid] = finished ? print : "";
         const changed = typeof known === "number" && updated > known;
         if (!(finished && changed)) continue;
+        this.#state.finished[sid] = ""; // a new result since the old state file: wake for it (after it settles)
       }
       if (finished) {
         if (this.#state.finished[sid] !== print || typeof known === "number") {
+          if (!(updated > (state.createdAt ?? 0) + 5000)) {
+            this.#state.finished[sid] = print;
+            continue;
+          }
+          if (!this.#settled(sid, "finished", print)) continue;
           this.#state.finished[sid] = print;
           delete this.#state.attention[sid];
-          if (updated > (state.createdAt ?? 0) + 5000) await this.#wake(agent, account, sid, "finished", state, live);
-        }
+          await this.#wake(agent, account, sid, "finished", state, live);
+        } else if (this.#state.pending?.[sid]?.event === "finished") delete this.#state.pending[sid];
         continue;
       }
       const why: string[] = [];
@@ -545,12 +601,63 @@ export class StudioBridge {
         why.push("no progress for 15+ min");
       // Once per real change: the reason and the session's summary, not its update time (it changes on every write).
       const mark = why.length ? `${why.join("|")}#${hashText(state.summary ?? "")}` : "";
-      if (mark && this.#state.attention[sid] !== mark)
-        await this.#wake(agent, account, sid, "needs-attention", state, live, why);
-      if (mark) this.#state.attention[sid] = mark;
-      else delete this.#state.attention[sid];
+      if (mark && this.#state.attention[sid] !== mark) {
+        if (this.#settled(sid, "needs-attention", mark)) {
+          await this.#wake(agent, account, sid, "needs-attention", state, live, why);
+          this.#state.attention[sid] = mark;
+        }
+      } else if (this.#state.pending?.[sid]?.event === "needs-attention") delete this.#state.pending[sid];
+      if (!mark) delete this.#state.attention[sid];
     }
     this.#save();
+  }
+
+  /**
+   * True when a wake for this change may go now: the same change was seen SETTLE_MS ago and the session's last wake is
+   * GAP_MS old; or the first change of this kind has waited MAX_WAIT_MS. Otherwise it stays pending (kept in state).
+   */
+  #settled(sid: string, event: "finished" | "needs-attention", mark: string): boolean {
+    const now = this.#now();
+    this.#state.pending ??= {};
+    this.#state.lastWake ??= {};
+    const was = this.#state.pending[sid];
+    const first = was && was.event === event ? was.first : now;
+    const since = was && was.event === event && was.mark === mark ? was.since : now;
+    this.#state.pending[sid] = { event, mark, since, first };
+    const calm = now - since >= SETTLE_MS && now - (this.#state.lastWake[sid] ?? 0) >= GAP_MS;
+    if (!calm && now - first < MAX_WAIT_MS) return false;
+    delete this.#state.pending[sid];
+    this.#state.lastWake[sid] = now;
+    return true;
+  }
+
+  /**
+   * Jev's cheap check before an expensive captain turn (14 Dec 2026): skip only when Jev is >= 90% sure the captain
+   * would do nothing. Never for a session waiting on a person (needs-you, blocked) or a summary about approvals,
+   * decisions, Nima, failures or errors; any Jev error or timeout wakes as before. Logged as "jev-skip".
+   */
+  async #nothingToDo(
+    account: ManaAccount,
+    sid: string,
+    event: "finished" | "needs-attention",
+    state: SessionState,
+    why: string[],
+    told: string,
+  ): Promise<boolean> {
+    const summary = state.summary ?? "";
+    if (NEEDS_YOU.has(String(state.status))) return false;
+    if (/approv|decision|decide|nima|your ok|merge ok|fail|error|refused|denied|blocked/i.test(summary)) return false;
+    const p = await this.#nothingChance({
+      event,
+      status: String(state.status ?? ""),
+      reason: why.join(", "),
+      summary,
+      receipt: String(state.receipt ?? ""),
+      previous_event_the_captain_saw: told,
+    }).catch(() => null);
+    if (p === null || p < JEV_SKIP_AT) return false;
+    this.#log(`${account}: jev-skip ${event} ${sid} p=${p.toFixed(2)}`);
+    return true;
   }
 
   /** Shown already: live cards always count; a card only logged in shadow mode is shown for real once live. */
@@ -574,8 +681,14 @@ export class StudioBridge {
     live: boolean,
     why: string[] = [],
   ): Promise<void> {
+    const told = this.#state.told?.[sid] ?? "none";
+    const seen = `${event} / ${String(state.status)}: ${state.summary ?? ""}`;
+    this.#state.told ??= {};
+    this.#state.told[sid] = seen;
+    if (await this.#nothingToDo(account, sid, event, state, why, told)) return;
     this.#log(`${account}: ${event} ${sid} -> ${agent.name}${live ? "" : " [shadow]"}`);
     if (!live) return;
+    const result = event === "finished" ? await this.#result(account, sid) : null;
     const payload = JSON.stringify({
       event,
       session: sid,
@@ -585,6 +698,7 @@ export class StudioBridge {
       ...(why.length ? { why } : {}),
       summary: state.summary,
       receipt: state.receipt ?? null,
+      ...(result ? { result } : {}),
     });
     try {
       await this.#host.wake(agent.id, EVENTS_ROUTINE_NAME, EVENTS_ROUTINE_INSTRUCTION, payload);
@@ -593,11 +707,33 @@ export class StudioBridge {
     }
   }
 
+  /**
+   * What `mana_studio status` would show (full receipt, last message, open approvals), fetched once here so the woken
+   * captain does not spend a model round trip on it (14 Dec 2026: 353 status calls for 325 wakes). Null on any error.
+   */
+  async #result(account: ManaAccount, sid: string): Promise<SessionResult | null> {
+    try {
+      const raw = await this.#remote(account, "status", { session: sid, last: 1 }, 60);
+      const status = statusResultSchema.parse(raw);
+      if (!status.ok) return null;
+      const last = status.recent.at(-1);
+      return {
+        receipt: status.receipt ?? null,
+        receiptMissing: status.receiptMissing,
+        waitingForApproval: status.waitingForApproval,
+        work: status.work,
+        ...(last?.text ? { lastMessage: last.text.slice(-1500) } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   #load(): BridgeState {
     try {
       return bridgeStateSchema.parse(JSON.parse(readFileSync(join(this.#dir, "state.json"), "utf8")));
     } catch {
-      return { boot: 0, finished: {}, attention: {}, shown: {} };
+      return { boot: 0, finished: {}, attention: {}, shown: {}, pending: {}, lastWake: {}, told: {} };
     }
   }
 

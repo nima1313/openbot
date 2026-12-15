@@ -25,7 +25,7 @@ const payloadSchema = z.looseObject({
 type Call = { account: string; command: string; args: Args };
 type Answers = { [command: string]: ((args: Args) => object) | undefined };
 
-function setup(answers: Answers = {}) {
+function setup(answers: Answers = {}, tier: Record<string, number> | null = null) {
   const home = mkdtempSync(join(tmpdir(), "mana-quiet-"));
   mkdirSync(join(home, "mana-bridge"), { recursive: true });
   mkdirSync(join(home, "gateway-state"), { recursive: true });
@@ -74,7 +74,15 @@ function setup(answers: Answers = {}) {
     now: () => clock,
     nothingChance: async () => null,
   });
-  const tool = new StudioTool(bridge, { home, now: () => clock });
+  const asked: string[] = [];
+  const tool = new StudioTool(bridge, {
+    home,
+    now: () => clock,
+    askTier: async (text) => {
+      asked.push(text);
+      return tier;
+    },
+  });
   const call = (args: ManaStudioArgs) => tool.call({ agentId: "a-trace", agentName: "Trace Engineer", args });
   const settle = async (s: Snapshot) => {
     await bridge.handle("nima", s);
@@ -89,7 +97,7 @@ function setup(answers: Answers = {}) {
     owners: {},
     ...part,
   });
-  return { home, bridge, tool, call, posted, woken, calls, settle, snap, tick: (ms: number) => (clock += ms) };
+  return { asked, home, bridge, tool, call, posted, woken, calls, settle, snap, tick: (ms: number) => (clock += ms) };
 }
 
 const answer = (actionId: string) => ({ contentItems: [{ text: JSON.stringify({ status: "answered", actionId }) }] });
@@ -228,5 +236,93 @@ describe("quiet Studio: mana_studio", () => {
       account: "nima2",
       project: "trace-cloud",
     });
+  });
+});
+
+describe("quiet Studio: Jev model picker", () => {
+  const owned = (t: ReturnType<typeof setup>, model?: string, effort?: string) =>
+    t.bridge.updateOwners((o) => {
+      o.sowned000001 = {
+        agentId: "a-trace",
+        agent: "Trace Engineer",
+        account: "nima2",
+        title: "E2E",
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+      };
+    });
+  const long = "Wait for CI on PR #41 and merge it when green; then rerun the nightly job and read its status back.";
+
+  it("start without a model takes Jev's tier and logs the pick", async () => {
+    const t = setup({}, { small: 0.82, medium: 0.15, top: 0.03 });
+    const res = await t.call({ action: "start", project: "trace-cloud", title: "Merge on green", text: long });
+    expect(res).toMatchObject({ ok: true, modelPick: { tier: "small", p: 0.82, by: "jev" } });
+    expect(t.calls.find((c) => c.command === "start")?.args).toMatchObject({
+      model: "anthropic/claude-haiku-5-5",
+      effort: "low",
+    });
+    expect(t.bridge.owners().snewsession01).toMatchObject({ model: "anthropic/claude-haiku-5-5", effort: "low" });
+  });
+
+  it("start falls back to Sonnet medium when Jev cannot answer or is unsure", async () => {
+    for (const tier of [null, { small: 0.4, medium: 0.35, top: 0.25 }]) {
+      const t = setup({}, tier);
+      const res = await t.call({
+        action: "start",
+        project: "trace-cloud",
+        title: "Fix it",
+        text: "Fix the login bug.",
+      });
+      expect(res).toMatchObject({ modelPick: { tier: "medium", by: "fallback" } });
+      expect(t.calls.find((c) => c.command === "start")?.args).toMatchObject({
+        model: "anthropic/claude-sonnet-5-5",
+        effort: "medium",
+      });
+    }
+  });
+
+  it("a model or effort the captain names wins and Jev is not asked", async () => {
+    const t = setup({}, { small: 0.99 });
+    const res = await t.call({
+      action: "start",
+      project: "trace-cloud",
+      title: "Design",
+      text: "Redesign the relay.",
+      model: "anthropic/claude-opus-5-5",
+    });
+    expect(res.modelPick).toBeUndefined();
+    expect(t.asked).toHaveLength(0);
+    expect(t.calls.find((c) => c.command === "start")?.args).toMatchObject({ model: "anthropic/claude-opus-5-5" });
+  });
+
+  it("send switches the model only when Jev's tier changes", async () => {
+    const t = setup({ "set-model": (a) => ({ ok: true, session: a.session }) }, { small: 0.9, medium: 0.1 });
+    owned(t);
+    const res = await t.call({ action: "send", session: "sowned000001", text: long });
+    expect(res).toMatchObject({ modelPick: { tier: "small", by: "jev", switched: true } });
+    expect(t.calls.filter((c) => c.command !== "usage").map((c) => c.command)).toEqual(["set-model", "send"]);
+    expect(t.calls.find((c) => c.command === "set-model")?.args).toMatchObject({
+      model: "anthropic/claude-haiku-5-5",
+      effort: "low",
+    });
+    await t.call({ action: "send", session: "sowned000001", text: long });
+    expect(t.calls.filter((c) => c.command !== "usage").map((c) => c.command)).toEqual(["set-model", "send", "send"]);
+  });
+
+  it("a short send never asks Jev or switches", async () => {
+    const t = setup({}, { small: 0.99 });
+    owned(t, "anthropic/claude-opus-5-5", "high");
+    await t.call({ action: "send", session: "sowned000001", text: "Yes, go ahead." });
+    expect(t.asked).toHaveLength(0);
+    expect(t.calls.filter((c) => c.command !== "usage").map((c) => c.command)).toEqual(["send"]);
+  });
+
+  it("send with a gated effort shows the card and sends nothing", async () => {
+    const t = setup({ "set-model": () => ({ ok: false, approval: "needed", error: "needs Nima's yes: effort max" }) });
+    owned(t);
+    const res = await t.call({ action: "send", session: "sowned000001", text: "Think hard.", effort: "max" });
+    expect(res).toMatchObject({ approval: "pending" });
+    expect(t.calls.filter((c) => c.command !== "usage").map((c) => c.command)).toEqual(["set-model"]);
+    expect(t.posted).toHaveLength(1);
   });
 });

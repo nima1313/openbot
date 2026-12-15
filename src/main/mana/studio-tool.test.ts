@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import type { ManaStudioArgs } from "../../backend/agent/mana-studio-tool";
 import { StudioBridge } from "./studio-bridge";
 import { StudioTool } from "./studio-tool";
@@ -23,9 +24,12 @@ const PROJECTS = {
   },
 };
 
-type Calls = { account: string; command: string; args: Record<string, unknown> }[];
+const argsSchema = z.looseObject({ session: z.string().optional() });
+type Args = z.infer<typeof argsSchema>;
+type Calls = { account: string; command: string; args: Args }[];
+type Answers = { [command: string]: ((account: string, args: Args) => unknown) | undefined };
 
-function setup(answers: Partial<Record<string, (account: string, args: Record<string, unknown>) => unknown>> = {}) {
+function setup(answers: Answers = {}) {
   const home = mkdtempSync(join(tmpdir(), "mana-tool-"));
   mkdirSync(join(home, "gateway-state"), { recursive: true });
   mkdirSync(join(home, "home/OpenBot/Shared/studio"), { recursive: true });
@@ -36,12 +40,14 @@ function setup(answers: Partial<Record<string, (account: string, args: Record<st
     shell: async (account: string, cmd: string) => {
       if (cmd.startsWith("cat ") || cmd.startsWith("mkdir")) return { code: 0, stdout: "ok\n", stderr: "" };
       const [, command = "", arg = ""] = cmd.match(/bridge_remote\.py (\S+) (\S+)/u) ?? [];
-      const args = JSON.parse(Buffer.from(arg, "base64").toString()) as Record<string, unknown>;
+      const args = argsSchema.parse(JSON.parse(Buffer.from(arg, "base64").toString()));
       calls.push({ account, command, args });
       const answer =
         answers[command]?.(account, args) ??
         (command === "projects"
-          ? PROJECTS[account as "nima" | "sajad"]
+          ? account === "sajad"
+            ? PROJECTS.sajad
+            : PROJECTS.nima
           : command === "start"
             ? { ok: true, session: "sabcdefgh1234" }
             : command === "usage"
@@ -74,7 +80,13 @@ describe("mana_studio tool", () => {
     const start = t.calls.find((c) => c.command === "start");
     expect(start).toMatchObject({
       account: "sajad",
-      args: { agent: "Trace Engineer", project: "trace-nima", group: "Trace", model: "anthropic/claude-opus-5-5" },
+      args: {
+        agent: "Trace Engineer",
+        project: "trace-nima",
+        group: "Trace",
+        model: "anthropic/claude-sonnet-5-5",
+        effort: "medium",
+      },
     });
     expect(t.bridge.owners().sabcdefgh1234).toMatchObject({ agentId: "id-Trace Engineer", account: "sajad" });
     const legacy = JSON.parse(readFileSync(join(t.home, "home/OpenBot/Shared/studio/session-accounts.json"), "utf8"));

@@ -83,3 +83,24 @@ export const CAPTAIN_ACTS: JevQuestion = {
       "in progress, it repeats what the captain already saw, or the only open item is an approval card the human already sees.",
   },
 };
+
+/**
+ * Brief or message -> the cheapest model tier that will do it well (Nima, 14 Dec 2026: "add Jev to make it even more
+ * cost efficient"). Wording tested by ManaBotProjectManager on 37 real session titles: 33 medium, 4 small, 0 top.
+ */
+export const MODEL_TIER: JevQuestion = {
+  instructions:
+    "Pick the cheapest AI coding model tier that will do this task well. Most tasks do not need the top tier; pick top " +
+    "only when a weaker model would likely get it wrong.",
+  criteria: {
+    small:
+      "Mechanical or watch-only work: wait for CI and merge on green, rerun or re-trigger a job, read a status, small " +
+      "config or text change, rename, simple lookup.",
+    medium:
+      "Normal engineering: implement or fix a feature, write tests, a focused investigation, a report from given data, " +
+      "a clear refactor.",
+    top:
+      "Hard work: architecture or design across many parts, subtle concurrency, production incident root cause, " +
+      "research that needs deep reasoning, security-sensitive change.",
+  },
+};

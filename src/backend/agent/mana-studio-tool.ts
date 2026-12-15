@@ -44,12 +44,12 @@ export const manaStudioToolSchema = z.object({
     .max(80)
     .optional()
     .describe(
-      "start, set_model, handoff: default anthropic/claude-opus-5-5. Free: anthropic/claude-haiku-5-5, anthropic/claude-sonnet-5-5, anthropic/claude-opus-5-5. Fable or Astra need Nima's yes (a card).",
+      "start, send, set_model, handoff. Leave it out (and effort) and Jev picks the cheapest fitting one: Haiku low, Sonnet medium or Opus high; on send it switches only when the work changes. Free: anthropic/claude-haiku-5-5, anthropic/claude-sonnet-5-5, anthropic/claude-opus-5-5. Fable or Astra need Nima's yes (a card).",
     ),
   effort: z
     .enum(MANA_STUDIO_EFFORTS)
     .optional()
-    .describe("start, set_model, handoff: default high. xhigh and max need Nima's yes (a card). Haiku: up to high."),
+    .describe("start, send, set_model, handoff. xhigh and max need Nima's yes (a card). Haiku: up to high."),
   account: z
     .enum(MANA_ACCOUNT_CHOICES)
     .optional()

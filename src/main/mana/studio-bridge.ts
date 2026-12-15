@@ -145,6 +145,9 @@ const ownerSchema = z.object({
   project: z.string().optional(),
   createdAt: z.number().optional(),
   linked: z.array(z.string()).optional(),
+  /** The model and effort mana_studio last set (start, set_model, handoff or a Jev pick on send). */
+  model: z.string().optional(),
+  effort: z.string().optional(),
 });
 export type SessionOwner = z.infer<typeof ownerSchema>;
 const ownersSchema = z.record(z.string(), ownerSchema);

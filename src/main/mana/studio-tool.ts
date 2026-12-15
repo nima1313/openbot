@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { normalizeUiBlockSpec } from "@openbot/contracts/ui-blocks";
 import { z } from "zod";
 import type { ManaStudioArgs, ManaStudioCall, ManaStudioResult } from "../../backend/agent/mana-studio-tool";
+import { jevAsk, MODEL_TIER } from "./jev";
 import { MANA_ACCOUNTS, type ManaAccount, type StudioBridge } from "./studio-bridge";
 
 /**
@@ -19,6 +20,19 @@ import { MANA_ACCOUNTS, type ManaAccount, type StudioBridge } from "./studio-bri
  */
 
 const CAPTAIN_MODEL = "anthropic/claude-opus-5-5";
+/** Jev's tier for a brief or message -> model and effort (when the captain names neither). */
+export const TIERS = {
+  small: { model: "anthropic/claude-haiku-5-5", effort: "low" },
+  medium: { model: "anthropic/claude-sonnet-5-5", effort: "medium" },
+  top: { model: "anthropic/claude-opus-5-5", effort: "high" },
+} as const;
+type Tier = keyof typeof TIERS;
+/** Jev's answer is used only this sure; below it start takes the fallback and send keeps the session's model. */
+const PICK_MIN_P = 0.5;
+/** A send this short ("yes", "go on", "merge it") says nothing about the work, so it never switches the model. */
+const SEND_PICK_MIN_CHARS = 80;
+export type ModelPick = { tier: Tier; p: number | null; by: "jev" | "fallback"; model: string; effort: string };
+export type TierAsk = (text: string, title?: string) => Promise<Record<string, number> | null>;
 const MOVE_WAIT_MS = 200_000;
 export const STANDING_APPROVALS = [
   "Standing approvals are in Shared/approval-policy.md (Nima, 12 Dec 2026). Do not ask for anything it allows.",
@@ -110,10 +124,16 @@ export class StudioTool {
   readonly #home: string;
   readonly #now: () => number;
 
-  constructor(bridge: StudioBridge, options: { home?: string; now?: () => number } = {}) {
+  readonly #askTier: TierAsk;
+
+  constructor(bridge: StudioBridge, options: { home?: string; now?: () => number; askTier?: TierAsk } = {}) {
     this.#bridge = bridge;
     this.#home = options.home ?? process.env.MANABOT_HOME ?? "/workspace/manabot";
     this.#now = options.now ?? Date.now;
+    this.#askTier =
+      options.askTier ??
+      ((text, title) =>
+        jevAsk(this.#home, { ...(title ? { session_title: title } : {}), task: text.slice(0, 6000) }, MODEL_TIER));
   }
 
   async call({ agentId, agentName, args }: ManaStudioCall): Promise<ManaStudioResult> {
@@ -139,7 +159,7 @@ export class StudioTool {
           const over = await this.#overBudget(me);
           if (over) return over;
         }
-        return this.#remote(this.#bridge.accountOf(sid), "send", { session: sid, agent: agentName, text: args.text });
+        return this.#send(me, sid, args);
       case "stop":
         if (!this.#starts(me, sid)) return fail(`Session ${sid} was not started by ${agentName}; refusing.`);
         return this.#remote(this.#bridge.accountOf(sid), "stop", { session: sid });
@@ -254,8 +274,11 @@ export class StudioTool {
   }
 
   async #start(me: Me, args: ManaStudioArgs, approval?: Approval): Promise<ManaStudioResult> {
-    const { project, title, text: brief, model, account: choice, machine, effort } = args;
+    const { project, title, text: brief, account: choice, machine } = args;
     if (!project || !title || !brief) return fail("start needs project, title and text (the full brief).");
+    const pick = args.model || args.effort ? null : await this.#pick(brief, title);
+    const model = args.model ?? pick?.model ?? CAPTAIN_MODEL;
+    const effort = args.effort ?? pick?.effort;
     const laptop = machine === "laptop";
     const over = await this.#overBudget(me);
     if (over) return over;
@@ -291,7 +314,7 @@ export class StudioTool {
         project: slug,
         title,
         brief: brief.includes("approval-policy.md") ? brief : `${brief}\n\n${STANDING_APPROVALS}`,
-        model: model ?? CAPTAIN_MODEL,
+        model,
         ...(effort ? { effort } : {}),
         ...(approval ? { approval } : {}),
         group,
@@ -311,10 +334,18 @@ export class StudioTool {
           title,
           project: found.slug,
           createdAt: this.#now(),
+          model,
+          ...(effort ? { effort } : {}),
         };
       });
     }
-    return { ...started, account, project: found.slug, machine: found.machine ?? nima.device ?? "own" };
+    return {
+      ...started,
+      account,
+      project: found.slug,
+      machine: found.machine ?? nima.device ?? "own",
+      ...(pick ? { modelPick: pick } : {}),
+    };
   }
 
   /**
@@ -376,6 +407,7 @@ export class StudioTool {
       return this.#gate(me, "set_model", result.error ?? "needs Nima's yes", { Session: sid }, args, (yes) =>
         this.#setModel(me, sid, args, yes),
       );
+    if (result.ok) this.#remember(sid, args.model, args.effort);
     return { ...result, account };
   }
 
@@ -389,14 +421,17 @@ export class StudioTool {
       group = groups[slug] ?? groups[slug.replace(/-cloud$/u, "")] ?? null;
     } catch {}
     const text = args.text ?? "";
+    const pick = args.model || args.effort ? null : await this.#pick(text, args.title ?? old?.title);
+    const model = args.model ?? pick?.model;
+    const effort = args.effort ?? pick?.effort;
     const result = startSchema.parse(
       await this.#bridge.remote(account, "handoff", {
         agent: me.name,
         session: sid,
         brief: text.includes("approval-policy.md") ? text : `${text}\n\n${STANDING_APPROVALS}`,
         ...(args.title ? { title: args.title } : {}),
-        ...(args.model ? { model: args.model } : {}),
-        ...(args.effort ? { effort: args.effort } : {}),
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
         ...(approval ? { approval } : {}),
         group,
       }),
@@ -415,10 +450,70 @@ export class StudioTool {
           title: args.title ?? old?.title ?? session,
           ...(old?.project ? { project: old.project } : {}),
           createdAt: this.#now(),
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
         };
       });
     }
-    return { ...result, account };
+    return { ...result, account, ...(pick ? { modelPick: pick } : {}) };
+  }
+
+  /** Jev's tier for this work; Sonnet medium when Jev cannot answer or is not sure. Never throws. */
+  async #pick(text: string, title?: string): Promise<ModelPick> {
+    let probabilities: Record<string, number> | null = null;
+    try {
+      probabilities = await this.#askTier(text, title);
+    } catch {}
+    const ranked = Object.entries(probabilities ?? {})
+      .filter((entry): entry is [Tier, number] => entry[0] in TIERS)
+      .sort((a, b) => b[1] - a[1]);
+    const best = ranked[0];
+    if (!best || best[1] < PICK_MIN_P) return { tier: "medium", p: best?.[1] ?? null, by: "fallback", ...TIERS.medium };
+    return { tier: best[0], p: Math.round(best[1] * 1000) / 1000, by: "jev", ...TIERS[best[0]] };
+  }
+
+  #remember(sid: string, model: string | undefined, effort: string | undefined): void {
+    this.#bridge.updateOwners((owners) => {
+      const owner = owners[sid];
+      if (!owner) return;
+      if (model) owner.model = model;
+      if (effort) owner.effort = effort;
+    });
+  }
+
+  /**
+   * send: a model or effort the captain names switches the session first (through the gate). Otherwise Jev reads the
+   * message and the session switches only when its tier changes, Jev is sure and the message says enough about the work.
+   */
+  async #send(me: Me, sid: string, args: ManaStudioArgs): Promise<ManaStudioResult> {
+    const account = this.#bridge.accountOf(sid);
+    const text = args.text ?? "";
+    let switched: ManaStudioResult | null = null;
+    let pick: ModelPick | null = null;
+    if (args.model || args.effort) {
+      switched = await this.#setModel(me, sid, args);
+      if (!switched.ok) return switched;
+    } else if (text.length >= SEND_PICK_MIN_CHARS) {
+      const owner = this.#bridge.owners()[sid];
+      pick = await this.#pick(text, owner?.title);
+      const current = owner?.model ?? CAPTAIN_MODEL;
+      const currentEffort = owner?.effort ?? "high";
+      if (pick.by === "jev" && (pick.model !== current || pick.effort !== currentEffort)) {
+        const result = startSchema.parse(
+          await this.#bridge.remote(account, "set-model", { session: sid, model: pick.model, effort: pick.effort }),
+        );
+        if (result.ok) {
+          this.#remember(sid, pick.model, pick.effort);
+          switched = { ...result, account };
+        }
+      }
+    }
+    const sent = await this.#remote(account, "send", { session: sid, agent: me.name, text });
+    return {
+      ...sent,
+      ...(pick ? { modelPick: { ...pick, switched: switched !== null } } : {}),
+      ...(switched && !pick ? { modelSet: { model: args.model, effort: args.effort } } : {}),
+    };
   }
 
   #list(me: { id: string; name: string }): ManaStudioResult {

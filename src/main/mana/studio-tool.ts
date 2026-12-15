@@ -6,13 +6,14 @@ import { normalizeUiBlockSpec } from "@openbot/contracts/ui-blocks";
 import { z } from "zod";
 import type { ManaStudioArgs, ManaStudioCall, ManaStudioResult } from "../../backend/agent/mana-studio-tool";
 import { jevAsk, MODEL_TIER } from "./jev";
-import { MANA_ACCOUNTS, type ManaAccount, type StudioBridge } from "./studio-bridge";
+import { ACCOUNT_AGENT_NAMES, MANA_ACCOUNTS, type ManaAccount, type StudioBridge } from "./studio-bridge";
 
 /**
  * ManaBot: the work behind the built-in mana_studio tool (src/backend/agent/mana-studio-tool.ts).
  * - start runs in the Mana account with the most credits (the model gateway's order; Nima's rule), with the project
  *   matched by name and machine in that account, and the message shown under the calling agent's own name;
- * - send, stop and move only for the agent that started the session; status also for agents that link to it;
+ * - send, stop and move only for the agent that started the session (move also for a linked account agent of the
+ *   source or target account); status and move dry runs also for agents that link to it;
  * - a rolling 24 h query budget per agent (home/OpenBot/Shared/studio/budgets.json, default 300);
  * - cloud by default (Nima, 12 Dec 2026): a laptop project with a cloud twin (`<slug>-cloud`, or `cloud` in
  *   Shared/studio/projects.json) starts as the twin unless the agent asks for machine "laptop";
@@ -166,7 +167,8 @@ export class StudioTool {
       case "link":
         return this.#link(me, sid);
       case "move":
-        if (!this.#starts(me, sid)) return fail(`Session ${sid} was not started by ${agentName}; refusing.`);
+        if (!this.#mayMove(me, sid, args.account, args.dryRun === true))
+          return fail(`Session ${sid} was not started by ${agentName}; refusing.`);
         return this.#move(sid, args.account, args.dryRun === true);
       case "set_model":
         if (!this.#starts(me, sid)) return fail(`Session ${sid} was not started by ${agentName}; refusing.`);
@@ -196,6 +198,21 @@ export class StudioTool {
     const own = this.#bridge.owners()[sid];
     if (own?.agentId) return own.agentId === me.id;
     return (own?.agent || this.#bridge.seen(sid)?.starter) === me.name;
+  }
+
+  /**
+   * Move: the starter; or (15 Dec 2026, Nima: "everything should move into nima2") a linked account agent
+   * ("Mana: Nima 2") for a move from or to its own account. A dry run only reads, so any reader may plan one.
+   */
+  #mayMove(me: { id: string; name: string }, sid: string, target: string | undefined, dryRun: boolean): boolean {
+    if (this.#starts(me, sid)) return true;
+    if (!this.#mayRead(me, sid)) return false;
+    if (dryRun) return true;
+    const from = this.#bridge.accountOf(sid);
+    return (
+      ACCOUNT_AGENT_NAMES[from] === me.name ||
+      (target !== undefined && isAccount(target) && ACCOUNT_AGENT_NAMES[target] === me.name)
+    );
   }
 
   #mayRead(me: { id: string; name: string }, sid: string): boolean {

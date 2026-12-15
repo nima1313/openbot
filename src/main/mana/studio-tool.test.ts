@@ -196,4 +196,36 @@ describe("mana_studio tool", () => {
     expect(t.bridge.accountOf("sabcdefgh1234")).toBe("sajad");
     expect((await t.call("B", { action: "move", session: "sabcdefgh1234", account: "nima" })).ok).toBe(false);
   });
+  it("a linked account agent may move a session from or to its account; other linked agents only dry-run (15 Dec)", async () => {
+    const t = setup({
+      probe: () => ({
+        ok: true,
+        exists: true,
+        machine: "nima",
+        device: "nima",
+        generating: false,
+        messages: ["m1"],
+        policies: { nima: "all" },
+        work: { state: "complete", active: 0 },
+      }),
+    });
+    await t.call("A", { action: "start", project: "trace", title: "T", text: "B", account: "nima" });
+    await t.call("Mana: Nima 2", { action: "link", session: "sabcdefgh1234" });
+    await t.call("TosanAgent", { action: "link", session: "sabcdefgh1234" });
+    const dry = await t.call("TosanAgent", {
+      action: "move",
+      session: "sabcdefgh1234",
+      account: "nima2",
+      dryRun: true,
+    });
+    expect(dry).toMatchObject({ ok: true, dryRun: true });
+    expect((await t.call("TosanAgent", { action: "move", session: "sabcdefgh1234", account: "nima2" })).ok).toBe(false);
+    expect(
+      (await t.call("Stranger", { action: "move", session: "sabcdefgh1234", account: "nima2", dryRun: true })).ok,
+    ).toBe(false);
+    expect((await t.call("Mana: Nima 2", { action: "move", session: "sabcdefgh1234", account: "nima2" })).ok).toBe(
+      true,
+    );
+    expect(t.bridge.accountOf("sabcdefgh1234")).toBe("nima2");
+  });
 });

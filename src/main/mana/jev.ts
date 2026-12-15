@@ -104,3 +104,22 @@ export const MODEL_TIER: JevQuestion = {
       "research that needs deep reasoning, security-sensitive change.",
   },
 };
+
+/**
+ * Studio background result -> does the session's model need a turn for it? (Nima, 14 Dec 2026: Jev as the middleman
+ * for Studio's CI and job wake-ups.) Studio asks only for all-green job batches; failures always wake.
+ */
+export const STUDIO_TURN: JevQuestion = {
+  instructions:
+    "A background job of an AI coding session (a CI run, a build, a test or a watcher) ended green. Waking the session's " +
+    "model to read the result costs an expensive model turn. Pick what the session would do with this result, given " +
+    "the session's status and summary.",
+  criteria: {
+    act:
+      "The session would act or report: a CI run or check it waited for finished and lets it merge, deploy, report or " +
+      "take its next step; the result contains an error, a warning, a question, or something new it has not seen yet.",
+    nothing:
+      "The session would do nothing: the work is still running elsewhere, the result repeats what the session already " +
+      "has or already reported, or it is a routine green check the session's summary says is done.",
+  },
+};

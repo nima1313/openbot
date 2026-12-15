@@ -15,6 +15,10 @@ const argsSchema = z.looseObject({
   effort: z.string().optional(),
   brief: z.string().optional(),
   approval: z.object({ by: z.string(), ref: z.string() }).optional(),
+  jev: z.boolean().optional(),
+  id: z.string().optional(),
+  verdict: z.string().optional(),
+  p: z.number().nullable().optional(),
 });
 type Args = z.infer<typeof argsSchema>;
 const payloadSchema = z.looseObject({
@@ -25,7 +29,11 @@ const payloadSchema = z.looseObject({
 type Call = { account: string; command: string; args: Args };
 type Answers = { [command: string]: ((args: Args) => object) | undefined };
 
-function setup(answers: Answers = {}, tier: Record<string, number> | null = null) {
+function setup(
+  answers: Answers = {},
+  tier: Record<string, number> | null = null,
+  turnNothing: () => Promise<number | null> = async () => null,
+) {
   const home = mkdtempSync(join(tmpdir(), "mana-quiet-"));
   mkdirSync(join(home, "mana-bridge"), { recursive: true });
   mkdirSync(join(home, "gateway-state"), { recursive: true });
@@ -73,6 +81,7 @@ function setup(answers: Answers = {}, tier: Record<string, number> | null = null
     log: () => {},
     now: () => clock,
     nothingChance: async () => null,
+    studioTurnNothing: turnNothing,
   });
   const asked: string[] = [];
   const tool = new StudioTool(bridge, {
@@ -324,5 +333,51 @@ describe("quiet Studio: Jev model picker", () => {
     expect(res).toMatchObject({ approval: "pending" });
     expect(t.calls.filter((c) => c.command !== "usage").map((c) => c.command)).toEqual(["set-model"]);
     expect(t.posted).toHaveLength(1);
+  });
+});
+
+describe("quiet Studio: Jev middleman for Studio's own job wake-ups", () => {
+  const question = {
+    id: "wbq1",
+    session: "s1",
+    result: "CI green on 1a2b3c",
+    sessionTitle: "E2E",
+    sessionStatus: "working",
+    sessionSummary: "Waiting for CI to merge PR #9",
+  };
+  const verdicts = (t: ReturnType<typeof setup>) =>
+    t.calls.filter((c) => c.command === "jev-verdict").map((c) => c.args);
+
+  it("answers skip when Jev is sure the session would do nothing, once per question", async () => {
+    const t = setup({ "jev-verdict": (a) => ({ ok: true, verdict: a.verdict }) }, null, async () => 0.95);
+    await t.bridge.handle("nima2", t.snap({ jev: [question] }));
+    await vi.waitFor(() => expect(verdicts(t)).toHaveLength(1));
+    expect(verdicts(t)[0]).toMatchObject({ id: "wbq1", verdict: "skip", p: 0.95 });
+    await t.bridge.handle("nima2", t.snap({ jev: [question] }));
+    expect(verdicts(t)).toHaveLength(1);
+  });
+
+  it("answers turn when Jev is unsure or cannot answer", async () => {
+    for (const p of [0.6, null]) {
+      const t = setup({}, null, async () => p);
+      await t.bridge.handle("nima2", t.snap({ jev: [question] }));
+      await vi.waitFor(() => expect(verdicts(t)).toHaveLength(1));
+      expect(verdicts(t)[0]).toMatchObject({ verdict: "turn" });
+    }
+  });
+
+  it("a shadow bridge neither offers to answer nor answers", async () => {
+    const t = setup({}, null, async () => 0.99);
+    writeFileSync(join(t.home, "mana-bridge/mode"), "shadow");
+    await t.bridge.handle("nima2", t.snap({ jev: [question] }));
+    await t.bridge.watch("nima2", "-");
+    expect(verdicts(t)).toHaveLength(0);
+    expect(t.calls.find((c) => c.command === "watch")?.args.jev).toBeUndefined();
+  });
+
+  it("a live bridge tells Studio it answers", async () => {
+    const t = setup();
+    await t.bridge.watch("nima2", "-");
+    expect(t.calls.find((c) => c.command === "watch")?.args.jev).toBe(true);
   });
 });

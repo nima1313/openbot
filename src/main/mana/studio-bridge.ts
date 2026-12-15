@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import type { UiBlockSpec } from "@openbot/contracts/ui-blocks";
 import { z } from "zod";
 import REMOTE_SOURCE from "../../../mana/studio/bridge_remote.py?raw";
-import { CAPTAIN_ACTS, jevAsk } from "./jev";
+import { CAPTAIN_ACTS, jevAsk, STUDIO_TURN } from "./jev";
 import type { ManaHub } from "./mana-hub";
 import {
   ASK_NO,
@@ -124,6 +124,20 @@ export const snapshotSchema = z.object({
   asks: z.array(studioAskSchema).catch([]),
   sessions: z.record(z.string(), sessionStateSchema).catch({}),
   owners: z.record(z.string(), z.array(z.string())).catch({}),
+  /** Studio's "does this green job result need a model turn?" questions (asked only of a live bridge). */
+  jev: z
+    .array(
+      z.object({
+        id: z.string(),
+        session: z.string().catch(""),
+        result: z.string().catch(""),
+        sessionTitle: z.string().catch(""),
+        sessionStatus: z.string().catch(""),
+        sessionSummary: z.string().catch(""),
+      }),
+    )
+    .optional()
+    .catch(undefined),
 });
 export type Snapshot = z.infer<typeof snapshotSchema>;
 
@@ -198,6 +212,8 @@ export interface StudioBridgeOptions {
   now?: () => number;
   /** P(the captain will do nothing with this event), or null when unknown. Default: Jev (jev.ts). */
   nothingChance?: (state: Record<string, string>) => Promise<number | null>;
+  /** P(a Studio session will do nothing with a green job result), or null. Default: Jev (STUDIO_TURN in jev.ts). */
+  studioTurnNothing?: (state: Record<string, string>) => Promise<number | null>;
 }
 
 const statusResultSchema = z.object({
@@ -242,6 +258,9 @@ export class StudioBridge {
   readonly #now: () => number;
   readonly #log: (line: string) => void;
   readonly #nothingChance: (state: Record<string, string>) => Promise<number | null>;
+  readonly #studioTurnNothing: (state: Record<string, string>) => Promise<number | null>;
+  /** Studio Jev questions already taken (answered or being answered) by this process. */
+  readonly #jevTaken = new Set<string>();
   readonly #uploaded = new Map<ManaAccount, string>();
   readonly #remoteHash = createHash("sha1").update(REMOTE_SOURCE).digest("hex").slice(0, 12);
   #state: BridgeState;
@@ -257,6 +276,8 @@ export class StudioBridge {
     this.#now = options.now ?? Date.now;
     this.#nothingChance =
       options.nothingChance ?? (async (state) => (await jevAsk(home, state, CAPTAIN_ACTS))?.nothing ?? null);
+    this.#studioTurnNothing =
+      options.studioTurnNothing ?? (async (state) => (await jevAsk(home, state, STUDIO_TURN))?.nothing ?? null);
     mkdirSync(this.#dir, { recursive: true });
     const file = join(this.#dir, "bridge.log");
     this.#log =
@@ -371,7 +392,7 @@ export class StudioBridge {
     const snap = await this.#remote(
       account,
       "watch",
-      { since, max: WATCH_SECONDS, sessions: routed, owners },
+      { since, max: WATCH_SECONDS, sessions: routed, owners, ...(this.live ? { jev: true } : {}) },
       WATCH_SECONDS + 90,
     );
     return snapshotSchema.parse(snap);
@@ -442,6 +463,15 @@ export class StudioBridge {
     const live = this.live;
     const routing = this.routing();
     const seenKeys = new Set<string>();
+
+    if (live)
+      for (const question of snap.jev ?? []) {
+        const key = `${account}:${question.id}`;
+        if (this.#jevTaken.has(key)) continue;
+        if (this.#jevTaken.size > 2000) this.#jevTaken.clear();
+        this.#jevTaken.add(key);
+        void this.#answerStudioTurn(account, question);
+      }
 
     for (const card of snap.cards) {
       const key = `card:${account}:${card.card}`;
@@ -683,6 +713,31 @@ export class StudioBridge {
     if (p === null || p < JEV_SKIP_AT) return false;
     this.#log(`${account}: jev-skip ${event} ${sid} p=${p.toFixed(2)}`);
     return true;
+  }
+
+  /**
+   * Studio asked whether a green job result needs a model turn: Jev's P(nothing) >= JEV_SKIP_AT -> skip, else (also when
+   * Jev cannot answer) turn. Studio wakes the session anyway if no verdict arrives in time.
+   */
+  async #answerStudioTurn(account: ManaAccount, question: NonNullable<Snapshot["jev"]>[number]): Promise<void> {
+    let p: number | null = null;
+    try {
+      p = await this.#studioTurnNothing({
+        session_title: question.sessionTitle,
+        session_status: question.sessionStatus,
+        session_summary: question.sessionSummary,
+        job_result: question.result,
+      });
+    } catch {}
+    const verdict = p !== null && p >= JEV_SKIP_AT ? "skip" : "turn";
+    this.#log(`${account}: studio turn ${question.id} (${question.session}) -> ${verdict} p=${p ?? "-"}`);
+    try {
+      await this.#remote(account, "jev-verdict", { id: question.id, verdict, p }, 60);
+    } catch (error) {
+      this.#log(
+        `${account}: jev-verdict failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300),
+      );
+    }
   }
 
   /** Shown already: live cards always count; a card only logged in shadow mode is shown for real once live. */

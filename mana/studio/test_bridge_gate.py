@@ -128,5 +128,39 @@ class Capsule(unittest.TestCase):
         self.assertEqual(st["lastQuiet"], {"job": "j1"})
 
 
+
+class JevMiddleman(unittest.TestCase):
+    """Studio's "does this green result need a turn?" questions, answered by the live bridge through Jev."""
+    def setUp(self):
+        fb.data = {}
+        now = int(__import__("time").time() * 1000)
+        jev = {"wbA": {"session": "s1", "askedAt": now - 1000, "result": "CI green", "verdict": None},
+               "wbOld": {"session": "s2", "askedAt": now - B.JEV_FRESH_MS - 1, "result": "old"},
+               "wbDone": {"session": "s3", "askedAt": now, "verdict": "skip"}}
+        fb._put(B.APP + "/background-work/jev", jev)
+
+    def test_only_fresh_open_questions_are_listed(self):
+        self.assertEqual([q["id"] for q in B.jev_questions()], ["wbA"])
+
+    def test_watch_lists_questions_and_says_alive_only_when_asked(self):
+        snap = call(B.cmd_watch, {"since": "x", "max": 0, "jev": True})
+        self.assertEqual([q["id"] for q in snap["jev"]], ["wbA"])
+        self.assertTrue(fb.read(B.APP + "/background-work/jevAlive"))
+        fb._put(B.APP + "/background-work/jevAlive", None)
+        snap = call(B.cmd_watch, {"since": "x", "max": 0})
+        self.assertNotIn("jev", snap)
+        self.assertIsNone(fb.read(B.APP + "/background-work/jevAlive"))
+
+    def test_verdict_is_written_once(self):
+        self.assertEqual(call(B.cmd_jev_verdict, {"id": "wbA", "verdict": "skip", "p": 0.93}), {"ok": True, "verdict": "skip"})
+        q = fb.read(B.APP + "/background-work/jev/wbA")
+        self.assertEqual((q["verdict"], q["p"], q["by"]), ("skip", 0.93, "jev"))
+        self.assertEqual(call(B.cmd_jev_verdict, {"id": "wbA", "verdict": "turn"})["already"], "skip")
+
+    def test_bad_input_is_refused(self):
+        self.assertFalse(call(B.cmd_jev_verdict, {"id": "../x", "verdict": "skip"})["ok"])
+        self.assertFalse(call(B.cmd_jev_verdict, {"id": "wbA", "verdict": "maybe"})["ok"])
+        self.assertFalse(call(B.cmd_jev_verdict, {"id": "nope", "verdict": "skip"})["ok"])
+
 if __name__ == "__main__":
     unittest.main()

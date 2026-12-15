@@ -64,6 +64,7 @@ import { ATTACHMENT_PREVIEW_CAPABILITY } from "./attachment-preview-v1";
 import { ATTACHMENT_RANGES_CAPABILITY } from "./attachment-ranges-v1";
 import { ATTACHMENT_THUMBHASH_CAPABILITY } from "./attachment-thumbhash-v1";
 import { ATTENTION_QUEUE_CAPABILITY } from "./attention-queue-v1";
+import { BACKGROUND_COMPACTION_CAPABILITY } from "./background-compaction-v1";
 import { BACKGROUND_PROCESSES_CAPABILITY } from "./background-processes-v1";
 import { BITWARDEN_CONNECTOR_CAPABILITY } from "./bitwarden-connector-v1";
 import { BROWSER_EGRESS_CAPABILITY } from "./browser-egress-v1";
@@ -112,6 +113,7 @@ import { CLAUDE_API_KEY_CAPABILITY } from "./claude-api-key-v1";
 import { CLAUDE_COMPACT_WINDOW_CAPABILITY } from "./claude-compact-window-v1";
 import { CLAUDE_USER_SETUP_CAPABILITY } from "./claude-user-setup-v1";
 import { CLIENT_BROWSER_CAPABILITY } from "./client-browser-v1";
+import { CLIENT_COMPUTER_CAPABILITY, CLIENT_COMPUTER_USE_CAPABILITY } from "./client-computer-v1";
 import { CODEX_API_KEY_CAPABILITY } from "./codex-api-key-v1";
 import { COMPUTER_ACTIVITY_CAPABILITY } from "./computer-activity-v1";
 import { CONDITIONAL_READ_CAPABILITY, SYNC_ONLY_RELOAD_CAPABILITY } from "./conditional-read-v1";
@@ -191,6 +193,7 @@ import { MCP_SIGN_IN_APP_CAPABILITY } from "./mcp-sign-in-app-v1";
 import { MCP_SIGN_IN_CAPABILITY } from "./mcp-sign-in-v1";
 import { MEDIA_APPROVAL_CHOICE_CAPABILITY } from "./media-approval-choice-v1";
 import { MEDIA_APPROVAL_CREDITS_CAPABILITY } from "./media-approval-credits-v1";
+import { MEMBER_MESSAGE_STATS_CAPABILITY } from "./member-message-stats-v1";
 import { TEAM_MEMORY_CHANGES_CAPABILITY } from "./memory-changes-v1";
 import { MEMORY_REVIEW_CAPABILITY } from "./memory-review-v1";
 import { TEAM_MESSAGE_CLIENT_ID_CAPABILITY } from "./message-client-id-v1";
@@ -256,6 +259,7 @@ import { TEAM_REASONING_EFFORTS_CAPABILITY } from "./reasoning-efforts-v1";
 import { TEAM_PERSISTENT_REASONING_CAPABILITY } from "./reasoning-efforts-v2";
 import { REMOTE_CHAT_CONTENT_CAPABILITY } from "./remote-chat-content-v1";
 import { teamRoutePathname } from "./route-pathname";
+import { ROUTINE_CALENDAR_CAPABILITY } from "./routine-calendar-v1";
 import { ROUTINE_CHECK_SCRIPTS_CAPABILITY } from "./routine-check-scripts-v1";
 import { ROUTINE_FLOW_STOP_CAPABILITY } from "./routine-flow-stop-v1";
 import { ROUTINE_FLOWS_CAPABILITY } from "./routine-flows-v1";
@@ -290,6 +294,7 @@ import { STORAGE_WORKFLOW_FILES_CAPABILITY } from "./storage-workflow-files-v1";
 import { TEAM_SUBAGENTS_CAPABILITY } from "./subagents-v1";
 import { SYNC_LOG_META_CAPABILITY } from "./sync-log-meta-v1";
 import { SYNC_CAPABILITY } from "./sync-v1";
+import { T3_CODE_CAPABILITY } from "./t3-code-v1";
 import { THREAD_MESSAGE_SEARCH_CAPABILITY } from "./thread-message-search-v1";
 import { TEAM_UI_BLOCK_AUTO_ANSWER_CAPABILITY } from "./ui-block-auto-answer-v1";
 import { TEAM_UI_BLOCK_HEALTH_CAPABILITY } from "./ui-block-health-v1";
@@ -334,6 +339,7 @@ import { VAULT_V3_CAPABILITY } from "./vault-v3";
 import { VAULT_V4_CAPABILITY } from "./vault-v4";
 import { TEAM_VIDEO_GENERATION_CAPABILITY } from "./video-generation-v1";
 import { VOICE_AGENT_PREPARE_CAPABILITY } from "./voice-agent-prepare-v1";
+import { VOICE_MESSAGE_AUDIO_CAPABILITY } from "./voice-message-audio-v1";
 import { VOICE_TRANSCRIPTION_CAPABILITY } from "./voice-transcription-v1";
 import { WATCH_RELAY_TEAM_CAPABILITY } from "./watch-relay-v1";
 import { WEBHOOK_AGENT_SECRET_CAPABILITY } from "./webhook-agent-secret-v1";
@@ -356,6 +362,7 @@ import { WORKFLOWS_CHANNELS_CAPABILITY } from "./workflows-channels-v1";
 import { WORKFLOWS_CHATS_CAPABILITY } from "./workflows-chats-v1";
 import { WORKFLOWS_CREDIT_MEDIA_UNAVAILABLE_CAPABILITY } from "./workflows-credit-media-unavailable-v1";
 import { WORKFLOWS_CREDIT_MEDIA_CAPABILITY } from "./workflows-credit-media-v1";
+import { WORKFLOWS_EMAIL_CAPABILITY } from "./workflows-email-v1";
 import { WORKFLOWS_GITHUB_CAPABILITY } from "./workflows-github-v1";
 import { WORKFLOWS_HIGGSFIELD_CAPABILITY } from "./workflows-higgsfield-v1";
 import { WORKFLOWS_MEDIA_ACCOUNT_CAPABILITY } from "./workflows-media-account-v1";
@@ -443,6 +450,7 @@ export {
   ANDROID_PUSH_NOTIFICATIONS_CAPABILITY,
   ATTACHMENT_PREVIEW_CAPABILITY,
   ATTACHMENT_RANGES_CAPABILITY,
+  BACKGROUND_COMPACTION_CAPABILITY,
   BACKGROUND_PROCESSES_CAPABILITY,
   BITWARDEN_CONNECTOR_CAPABILITY,
   BROWSER_EGRESS_CAPABILITY,
@@ -524,6 +532,7 @@ export {
   MCP_SIGN_IN_CAPABILITY,
   MEDIA_APPROVAL_CHOICE_CAPABILITY,
   MEDIA_APPROVAL_CREDITS_CAPABILITY,
+  MEMBER_MESSAGE_STATS_CAPABILITY,
   MEMORY_REVIEW_CAPABILITY,
   MESSAGE_DELETE_CAPABILITY,
   MESSAGE_PINS_CAPABILITY,
@@ -559,6 +568,7 @@ export {
   PUSH_NOTIFICATION_THREADS_CAPABILITY,
   PUSH_NOTIFICATIONS_CAPABILITY,
   QUIET_TURN_CAPABILITY,
+  ROUTINE_CALENDAR_CAPABILITY,
   ROUTINE_CHECK_SCRIPTS_CAPABILITY,
   ROUTINE_FLOW_STOP_CAPABILITY,
   ROUTINE_FLOWS_CAPABILITY,
@@ -591,6 +601,7 @@ export {
   STORAGE_USER_FILES_CAPABILITY,
   SYNC_CAPABILITY,
   SYNC_LOG_META_CAPABILITY,
+  T3_CODE_CAPABILITY,
   TEAM_BROWSER_NAVIGATION_CAPABILITY,
   TEAM_BROWSER_VIEW_CAPABILITY,
   TEAM_BROWSER_VIEW_CLIPBOARD_CAPABILITY,
@@ -647,6 +658,7 @@ export {
   WORKFLOWS_CHATS_CAPABILITY,
   WORKFLOWS_CREDIT_MEDIA_CAPABILITY,
   WORKFLOWS_CREDIT_MEDIA_UNAVAILABLE_CAPABILITY,
+  WORKFLOWS_EMAIL_CAPABILITY,
   WORKFLOWS_GITHUB_CAPABILITY,
   WORKFLOWS_HIGGSFIELD_CAPABILITY,
   WORKFLOWS_MEDIA_ACCOUNT_CAPABILITY,
@@ -1075,6 +1087,14 @@ const TEAM_CAPABILITY_REGISTRY = [
   [TEAM_PERSISTENT_REASONING_CAPABILITY, V10],
   [ANTIGRAVITY_ACCOUNT_CODE_SIGN_IN_CAPABILITY, V10],
   [VOICE_AGENT_PREPARE_CAPABILITY, V10],
+  [CLIENT_COMPUTER_CAPABILITY, V10],
+  [WORKFLOWS_EMAIL_CAPABILITY, V10],
+  [VOICE_MESSAGE_AUDIO_CAPABILITY, V10],
+  [ROUTINE_CALENDAR_CAPABILITY, V10],
+  [BACKGROUND_COMPACTION_CAPABILITY, V10],
+  [MEMBER_MESSAGE_STATS_CAPABILITY, V10],
+  [CLIENT_COMPUTER_USE_CAPABILITY, V10],
+  [T3_CODE_CAPABILITY, V10],
 ] as const satisfies readonly (readonly [string, TeamCapabilityPlacement])[];
 
 export const TEAM_CURRENT_CAPABILITIES = TEAM_CAPABILITY_REGISTRY.map(([capability]) => capability);

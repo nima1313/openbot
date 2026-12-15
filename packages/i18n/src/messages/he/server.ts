@@ -381,13 +381,16 @@ export const messages = {
   "server.settings.experimentalCrm": "CRM",
   "server.settings.experimentalCrmDescription":
     "הצג את דף ה-CRM לבעלים ולמנהלים, אפשר לסוכנים לקרוא את ה-CRM וסנכרן את Stripe. כשמכבים אותו, הנתונים נשארים.",
-  "server.settings.experimentalEmail": "דואר",
-  "server.settings.experimentalEmailDescription":
+  "server.settings.backgroundCompaction": "כיווץ ברקע",
+  "server.settings.backgroundCompactionDescription":
+    "סוכני Claude ו-Pi מכינים כיווץ בזמן שהם עובדים, כך שצ׳אט ארוך לא מחכה לו. כל כיווץ מוכן הוא קריאה נוספת למודל.",
+  "server.settings.backgroundCompactionLoadFailed": "לא ניתן לטעון את הגדרת הכיווץ ברקע של השרת הזה.",
+  "server.settings.email": "דואר",
+  "server.settings.emailDescription":
     "הצג את דף הדואר לכל החברים, ובדוק אם יש דואר חדש בתיבות. כשמכבים אותו, החשבונות נשארים.",
-  "server.settings.experimentalEmailDefault": "תיבת דואר ברירת מחדל",
-  "server.settings.experimentalEmailDefaultDescription":
-    "דף האימייל נפתח בתיבה זו. אפליקציות מגרסה קודמת מציגות רק את התיבה הזו.",
-  "server.settings.experimentalMailboxEmpty": "חבר תיבת דואר תחילה.",
+  "server.settings.emailDefault": "תיבת דואר ברירת מחדל",
+  "server.settings.emailDefaultDescription": "דף האימייל נפתח בתיבה זו. אפליקציות מגרסה קודמת מציגות רק את התיבה הזו.",
+  "server.settings.emailMailboxEmpty": "חבר תיבת דואר תחילה.",
   "server.settings.agentDefaultsTitle": "ברירות מחדל של סוכנים",
   "server.settings.threadsCard": "שרשורים ואזור זמן",
   "server.settings.creditsCard": "קרדיטים",
@@ -782,7 +785,7 @@ export const messages = {
   "server.update.path.container":
     "במארח Docker, יש למשוך את תמונת OpenBot החדשה וליצור את הקונטיינר מחדש עם אותם כרכי נתונים. יש להמתין קודם לסיום עבודה פעילה. יש לשמור את הכרכים הקיימים כדי לשמור על הנתונים.",
   "server.update.path.manual":
-    "ההתקנה הזו אינה יכולה להחליף את עצמה. יש לבקש ממנהל המארח להתקין את הגרסה התואמת מ-github.com/nightly-labs/openbot/releases. יש לשמור על נתוני OpenBot הקיימים.",
+    "ההתקנה הזו אינה יכולה להחליף את עצמה. יש לבקש ממנהל המארח להתקין את הגרסה התואמת מ-github.com/openbot-hub/openbot/releases. יש לשמור על נתוני OpenBot הקיימים.",
   "server.update.path.unavailable": "זוהי מהדורת פיתוח. יש להשתמש במהדורה מותקנת של OpenBot כדי לבדוק עדכונים.",
   "server.update.check": "בדיקת עדכונים",
   "server.update.start": "עדכון כשאין פעילות",
@@ -925,4 +928,35 @@ export const messages = {
   "server.settings.remoteChatContent": "טעינת תוכן מרוחק בצ'אטים",
   "server.settings.remoteChatContentDescription":
     "הצגת תמונות, סמלי אתרים, תרשימים ודפים שטוענים תוכן מאתרים אחרים בצ'אטים. כשהאפשרות כבויה, התוכן נטען רק אחרי לחיצה, כך שאתרים אחרים לא יודעים מתי צ'אט נפתח. ההגדרה חלה על כל מי שבשרת הזה.",
+  "server.settings.computerAccessTitle": "המחשב שלך",
+  "server.settings.computerAccess": "שיתוף המחשב הזה עם סוכנים",
+  "server.settings.computerAccessDescription":
+    "כך סוכנים בשרת הזה יוכלו להריץ פקודות, לקרוא ולכתוב קבצים, לפתוח דפים ולצלם את המסך במחשב הזה כשמבקשים מהם. רק ההודעות שלך יכולות להשתמש בזה, ורק כל עוד OpenBot פתוח כאן.",
+  "server.settings.computerAccessComputerUseDescription":
+    "סוכנים בשרת הזה יוכלו אז להריץ פקודות, לקרוא ולכתוב קבצים, לפתוח דפים, לצלם מסך ולהשתמש באפליקציות שלך עם העכבר והמקלדת דרך Computer Use במחשב הזה כשתבקש מהם. רק ההודעות שלך יכולות להשתמש בזה, ורק כל עוד OpenBot פתוח כאן.",
+  "server.settings.computerAccessMode": "אישור פעולות",
+  "server.settings.computerAccessAsk": "לשאול בכל פעם",
+  "server.settings.computerAccessFull": "גישה מלאה",
+  "server.settings.computerAccessAskDescription":
+    "OpenBot שואל לפני כל פעולה. אפשר לאשר סוכן תמיד עד לכיבוי השיתוף או ליציאה מ-OpenBot.",
+  "server.settings.computerAccessFullDescription":
+    "סוכנים מבצעים פעולות בלי לשאול. יש להשתמש בזה רק בשרת מהימן: מי ששולט בו יוכל לשלוט גם במחשב הזה.",
+  "server.settings.computerAccessLoadFailed": "לא ניתן לטעון את הגדרת שיתוף המחשב.",
+  "server.computer.approve.title": "סוכן רוצה להשתמש במחשב הזה",
+  "server.computer.approve.message": "{agent} בשרת {server} רוצה לבצע את הפעולה הזו במחשב שלך:",
+  "server.computer.approve.run": "הרצת פקודה בתיקייה {folder}:\n\n{command}",
+  "server.computer.approve.readFile": "קריאת הקובץ {path}",
+  "server.computer.approve.writeFile": "כתיבת הקובץ {path}:\n\n{text}",
+  "server.computer.approve.appendFile": "הוספת טקסט לקובץ {path}:\n\n{text}",
+  "server.computer.approve.listDirectory": "הצגת התוכן של התיקייה {path}",
+  "server.computer.approve.open": "פתיחת {target}",
+  "server.computer.approve.screenshot": "צילום מסך של התצוגה הראשית",
+  "server.computer.approve.rename": "שינוי שם המחשב הזה ל-{name}",
+  "server.computer.approve.computerUse": "שימוש בעכבר, במקלדת ובמסך של המחשב הזה: {tool}\n\n{arguments}",
+  "server.computer.approve.deny": "דחייה",
+  "server.computer.approve.allow": "אישור",
+  "server.computer.approve.always": "אישור תמיד לסוכן הזה",
+  "server.settings.computerName": "שם המחשב",
+  "server.settings.computerNameDescription":
+    "הסוכנים משתמשים בשם הזה עבור המחשב הזה. כל השרתים שמשתפים איתם את המחשב רואים את אותו השם. אפשר להשאיר ריק כדי להשתמש בשם המערכת.",
 } as const satisfies PartialTranslation<typeof source>;

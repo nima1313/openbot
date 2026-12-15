@@ -383,13 +383,18 @@ export const messages = {
   "server.settings.experimentalCrm": "CRM",
   "server.settings.experimentalCrmDescription":
     "Pokaż stronę CRM właścicielom i administratorom, pozwól agentom czytać CRM i synchronizuj Stripe. Po wyłączeniu dane zostają.",
-  "server.settings.experimentalEmail": "Poczta",
-  "server.settings.experimentalEmailDescription":
+  "server.settings.backgroundCompaction": "Kompaktowanie w tle",
+  "server.settings.backgroundCompactionDescription":
+    "Agenci Claude i Pi przygotowują kompaktowanie podczas pracy, więc długi czat na nie nie czeka. Każde przygotowane kompaktowanie to jedno dodatkowe wywołanie modelu.",
+  "server.settings.backgroundCompactionLoadFailed":
+    "Nie udało się wczytać ustawienia kompaktowania w tle tego serwera.",
+  "server.settings.email": "Poczta",
+  "server.settings.emailDescription":
     "Pokaż stronę Poczta wszystkim członkom i sprawdzaj nowe wiadomości w skrzynkach. Po wyłączeniu konta zostają.",
-  "server.settings.experimentalEmailDefault": "Domyślna skrzynka",
-  "server.settings.experimentalEmailDefaultDescription":
+  "server.settings.emailDefault": "Domyślna skrzynka",
+  "server.settings.emailDefaultDescription":
     "Strona poczty otwiera się na tej skrzynce. Aplikacje z wcześniejszej wersji pokazują tylko tę skrzynkę.",
-  "server.settings.experimentalMailboxEmpty": "Najpierw połącz skrzynkę.",
+  "server.settings.emailMailboxEmpty": "Najpierw połącz skrzynkę.",
   "server.settings.agentDefaultsTitle": "Ustawienia domyślne agentów",
   "server.settings.threadsCard": "Wątki i strefa czasowa",
   "server.settings.creditsCard": "Kredyty",
@@ -748,7 +753,7 @@ export const messages = {
   "server.update.path.container":
     "Na hoście Docker pobierz nowy obraz OpenBot i utwórz kontener ponownie z tymi samymi woluminami danych. Najpierw poczekaj na zakończenie aktywnej pracy. Zachowaj istniejące woluminy, aby nie stracić danych.",
   "server.update.path.manual":
-    "Ta instalacja nie może sama się zastąpić. Poproś administratora hosta o zainstalowanie zgodnego wydania z github.com/nightly-labs/openbot/releases. Zachowaj istniejące dane OpenBot.",
+    "Ta instalacja nie może sama się zastąpić. Poproś administratora hosta o zainstalowanie zgodnego wydania z github.com/openbot-hub/openbot/releases. Zachowaj istniejące dane OpenBot.",
   "server.update.path.unavailable":
     "To jest kompilacja deweloperska. Użyj zainstalowanego wydania OpenBot, aby sprawdzać aktualizacje.",
   "server.update.check": "Sprawdź aktualizacje",
@@ -897,4 +902,35 @@ export const messages = {
   "server.settings.remoteChatContent": "Wczytuj treści zdalne w czatach",
   "server.settings.remoteChatContentDescription":
     "Pokazuj w czatach obrazy, ikony witryn, diagramy i strony, które wczytują treści z innych witryn. Gdy to jest wyłączone, te treści wczytują się dopiero po kliknięciu, więc inne witryny nie wiedzą, kiedy otwiera się czat. Dotyczy to wszystkich na tym serwerze.",
+  "server.settings.computerAccessTitle": "Twój komputer",
+  "server.settings.computerAccess": "Udostępniaj ten komputer agentom",
+  "server.settings.computerAccessDescription":
+    "Agenci na tym serwerze mogą wtedy uruchamiać polecenia, czytać i zapisywać pliki, otwierać strony i robić zrzuty ekranu na tym komputerze, gdy ich o to poprosisz. Mogą z tego korzystać tylko twoje własne wiadomości i tylko wtedy, gdy OpenBot jest tu otwarty.",
+  "server.settings.computerAccessComputerUseDescription":
+    "Agenci na tym serwerze mogą wtedy na tym komputerze uruchamiać polecenia, czytać i zapisywać pliki, otwierać strony, robić zrzuty ekranu i obsługiwać Twoje aplikacje myszą i klawiaturą przez Computer Use, gdy ich o to poprosisz. Mogą z tego korzystać tylko Twoje własne wiadomości i tylko wtedy, gdy OpenBot jest tu otwarty.",
+  "server.settings.computerAccessMode": "Zatwierdzanie",
+  "server.settings.computerAccessAsk": "Pytaj za każdym razem",
+  "server.settings.computerAccessFull": "Pełny dostęp",
+  "server.settings.computerAccessAskDescription":
+    "OpenBot pyta cię przed każdą akcją. Możesz zawsze zezwalać agentowi, dopóki nie wyłączysz udostępniania lub nie zamkniesz OpenBot.",
+  "server.settings.computerAccessFullDescription":
+    "Agenci wykonują akcje bez pytania. Używaj tego tylko na serwerze, któremu ufasz: osoby, które nim sterują, mogą wtedy sterować też tym komputerem.",
+  "server.settings.computerAccessLoadFailed": "Nie udało się wczytać ustawienia udostępniania komputera.",
+  "server.computer.approve.title": "Agent chce użyć tego komputera",
+  "server.computer.approve.message": "{agent} na {server} chce zrobić to na twoim komputerze:",
+  "server.computer.approve.run": "Uruchom polecenie w {folder}:\n\n{command}",
+  "server.computer.approve.readFile": "Odczytaj plik {path}",
+  "server.computer.approve.writeFile": "Zapisz plik {path}:\n\n{text}",
+  "server.computer.approve.appendFile": "Dodaj tekst do pliku {path}:\n\n{text}",
+  "server.computer.approve.listDirectory": "Pokaż zawartość folderu {path}",
+  "server.computer.approve.open": "Otwórz {target}",
+  "server.computer.approve.screenshot": "Zrób zrzut ekranu głównego wyświetlacza",
+  "server.computer.approve.rename": "Zmień nazwę tego komputera na {name}",
+  "server.computer.approve.computerUse": "Używaj myszy, klawiatury i ekranu tego komputera: {tool}\n\n{arguments}",
+  "server.computer.approve.deny": "Odrzuć",
+  "server.computer.approve.allow": "Zezwól",
+  "server.computer.approve.always": "Zawsze zezwalaj temu agentowi",
+  "server.settings.computerName": "Nazwa komputera",
+  "server.settings.computerNameDescription":
+    "Agenci używają tej nazwy dla tego komputera. Wszystkie serwery, którym go udostępniasz, widzą tę samą nazwę. Zostaw puste, aby użyć nazwy systemowej.",
 } as const satisfies PartialTranslation<typeof source>;

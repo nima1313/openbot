@@ -11,6 +11,7 @@ export const messages = {
     "Сохранённое значение {value} недоступно. Выберите другое значение или сбросьте его.",
   "mobile.agent.session.pending": "Изменения вступят в силу на следующем ходе.",
   "mobile.agent.pin.pin": "Закрепить",
+  "mobile.agent.pin.pinToTop": "Закрепить вверху",
   "mobile.agent.pin.unpin": "Открепить",
   "mobile.agent.pin.pinInFolder": "Закрепить в папке",
   "mobile.agent.pin.unpinFromFolder": "Открепить в папке",
@@ -676,6 +677,10 @@ export const messages = {
   "mobile.agent.add.descriptionPlaceholder":
     "Планировать поездки, сравнивать варианты или помогать в повседневных делах.",
   "mobile.agent.add.nameRequired": "Введите имя агента.",
+  "mobile.agent.add.providerSetupTitle": "Сначала настройте провайдера",
+  "mobile.agent.add.providerSetupManage": "Откройте «Провайдеры», чтобы настроить его, и создайте агента снова.",
+  "mobile.agent.add.providerSetupAsk": "Попросите владельца сервера настроить его и повторите попытку.",
+  "mobile.agent.add.openProviders": "Открыть «Провайдеры»",
   "mobile.agent.edit.loading": "Агент загружается…",
   "mobile.agent.edit.gone": "Этот агент больше не доступен на этом хосте.",
   "mobile.agent.edit.failed": "OpenBot не смог обновить этого агента.",

@@ -384,13 +384,17 @@ export const messages = defineMessages("server", {
   "server.settings.experimentalCrm": "CRM",
   "server.settings.experimentalCrmDescription":
     "Show the CRM page to owners and admins, let agents read the CRM, and sync Stripe. When you turn it off, the data stays.",
-  "server.settings.experimentalEmail": "Email",
-  "server.settings.experimentalEmailDescription":
+  "server.settings.backgroundCompaction": "Background compaction",
+  "server.settings.backgroundCompactionDescription":
+    "Claude and Pi agents prepare a compaction while they work, so a long chat does not wait for it. Each prepared compaction is one more model call.",
+  "server.settings.backgroundCompactionLoadFailed": "Could not load the background compaction setting of this server.",
+  "server.settings.email": "Email",
+  "server.settings.emailDescription":
     "Show the Email page to all members, and check the mailboxes for new mail. When you turn it off, the accounts stay.",
-  "server.settings.experimentalEmailDefault": "Default mailbox",
-  "server.settings.experimentalEmailDefaultDescription":
+  "server.settings.emailDefault": "Default mailbox",
+  "server.settings.emailDefaultDescription":
     "The Email page opens on this mailbox. Apps from an earlier release show only this mailbox.",
-  "server.settings.experimentalMailboxEmpty": "Connect a mailbox first.",
+  "server.settings.emailMailboxEmpty": "Connect a mailbox first.",
   "server.settings.agentDefaultsTitle": "Agent defaults",
   "server.settings.threadsCard": "Threads and timezone",
   "server.settings.creditsCard": "Credits",
@@ -784,7 +788,7 @@ export const messages = defineMessages("server", {
   "server.update.path.container":
     "On the Docker host, pull the new OpenBot image and create the container again with the same data volumes. Wait for active work to finish first. Keep the existing volumes to preserve your data.",
   "server.update.path.manual":
-    "This installation cannot replace itself. Ask the host administrator to install the compatible release from github.com/nightly-labs/openbot/releases. Keep the existing OpenBot data.",
+    "This installation cannot replace itself. Ask the host administrator to install the compatible release from github.com/openbot-hub/openbot/releases. Keep the existing OpenBot data.",
   "server.update.path.unavailable":
     "This is a development build. Use an installed OpenBot release to check for updates.",
   "server.update.check": "Check for updates",
@@ -939,4 +943,35 @@ export const messages = defineMessages("server", {
   "server.settings.remoteChatContent": "Load remote content in chats",
   "server.settings.remoteChatContentDescription":
     "Show pictures, site icons, diagrams and pages that load content from other web sites in chats. When this is off, this content loads only after a click, so other web sites do not learn when a chat opens. This applies to everyone on this server.",
+  "server.settings.computerAccessTitle": "Your computer",
+  "server.settings.computerAccess": "Share this computer with agents",
+  "server.settings.computerAccessDescription":
+    "Agents on this server can then run commands, read and write files, open pages and take screenshots on this computer when you ask them. Only your own messages can use it, and only while OpenBot is open here.",
+  "server.settings.computerAccessComputerUseDescription":
+    "Agents on this server can then run commands, read and write files, open pages, take screenshots and use your apps with the mouse and keyboard through Computer Use on this computer when you ask them. Only your own messages can use it, and only while OpenBot is open here.",
+  "server.settings.computerAccessMode": "Approval",
+  "server.settings.computerAccessAsk": "Ask each time",
+  "server.settings.computerAccessFull": "Full access",
+  "server.settings.computerAccessAskDescription":
+    "OpenBot asks you before each action. You can always allow an agent until you turn sharing off or quit OpenBot.",
+  "server.settings.computerAccessFullDescription":
+    "Agents do actions without a question. Use this only on a server that you trust: the people who control it can then control this computer.",
+  "server.settings.computerAccessLoadFailed": "Could not load the computer sharing setting.",
+  "server.computer.approve.title": "Agent wants to use this computer",
+  "server.computer.approve.message": "{agent} on {server} wants to do this on your computer:",
+  "server.computer.approve.run": "Run a command in {folder}:\n\n{command}",
+  "server.computer.approve.readFile": "Read the file {path}",
+  "server.computer.approve.writeFile": "Write the file {path}:\n\n{text}",
+  "server.computer.approve.appendFile": "Add text to the file {path}:\n\n{text}",
+  "server.computer.approve.listDirectory": "Show the contents of the folder {path}",
+  "server.computer.approve.open": "Open {target}",
+  "server.computer.approve.screenshot": "Take a screenshot of the main display",
+  "server.computer.approve.rename": "Rename this computer to {name}",
+  "server.computer.approve.computerUse": "Use the mouse, keyboard and screen of this computer: {tool}\n\n{arguments}",
+  "server.computer.approve.deny": "Deny",
+  "server.computer.approve.allow": "Allow",
+  "server.computer.approve.always": "Always allow this agent",
+  "server.settings.computerName": "Computer name",
+  "server.settings.computerNameDescription":
+    "Agents use this name for this computer. All servers that you share it with see the same name. Leave it empty to use the system name.",
 });

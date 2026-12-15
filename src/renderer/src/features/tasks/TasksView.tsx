@@ -497,7 +497,7 @@ export function TasksView(props: TasksViewProps) {
       draft.pending = null;
       draft.took = null;
       if (draft.selectedId === start.task.id) draft.selectedId = null;
-      draft.draft = start.text;
+      draft.draft = draft.draft.trim() ? `${start.text}\n\n${draft.draft}` : start.text;
       draft.agentId = start.task.agentId;
       draft.focusRequest += 1;
     });
@@ -523,6 +523,7 @@ export function TasksView(props: TasksViewProps) {
   }
 
   async function sendToTask(taskId: string, text: string): Promise<boolean> {
+    if (state.selectedId !== taskId) return false;
     const task = taskOf(taskId);
     if (!task || task.id.startsWith("pending:")) return false;
     const target = { agentId: task.agentId, taskId: task.id };
@@ -717,15 +718,12 @@ export function TasksView(props: TasksViewProps) {
       return current && !current.id.startsWith("pending:") ? current : null;
     };
     const owner = () => agentOf(task()?.agentId ?? "");
-    const messages = createProjection<AgentMessage[]>(
-      () => {
-        const conversation = state.conversations[taskId];
-        const shown = conversation?.messages.filter((message) => message.questionPrompt?.resolution !== null);
-        return shown ? toAgentMessages(shown, task()?.agentId) : [];
-      },
-      [],
-      { key: "id" },
-    );
+    const convertedMessages = createMemo(() => {
+      const conversation = state.conversations[taskId];
+      const shown = conversation?.messages.filter((message) => message.questionPrompt?.resolution !== null);
+      return shown ? toAgentMessages(shown, task()?.agentId) : [];
+    });
+    const messages = createProjection<AgentMessage[]>(() => convertedMessages(), [], { key: "id" });
     const streamHeld = createTurnStreamHold(() => hosted()?.activeTurnId);
     const shownMessages = createMemo(() =>
       props.responseStyle === "natural"

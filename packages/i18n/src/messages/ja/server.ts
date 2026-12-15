@@ -366,13 +366,17 @@ export const messages = {
   "server.settings.experimentalCrm": "CRM",
   "server.settings.experimentalCrmDescription":
     "オーナーと管理者に CRM ページを表示し、エージェントが CRM を読めるようにして、Stripe と同期します。オフにしてもデータは残ります。",
-  "server.settings.experimentalEmail": "メール",
-  "server.settings.experimentalEmailDescription":
+  "server.settings.backgroundCompaction": "バックグラウンド圧縮",
+  "server.settings.backgroundCompactionDescription":
+    "Claude と Pi のエージェントは作業中に圧縮を準備するため、長いチャットが圧縮を待ちません。準備した圧縮ごとにモデル呼び出しが 1 回増えます。",
+  "server.settings.backgroundCompactionLoadFailed": "このサーバーのバックグラウンド圧縮の設定を読み込めませんでした。",
+  "server.settings.email": "メール",
+  "server.settings.emailDescription":
     "すべてのメンバーにメールページを表示し、メールボックスの新着メールを確認します。オフにしてもアカウントは残ります。",
-  "server.settings.experimentalEmailDefault": "既定のメールボックス",
-  "server.settings.experimentalEmailDefaultDescription":
+  "server.settings.emailDefault": "既定のメールボックス",
+  "server.settings.emailDefaultDescription":
     "メールページはこのメールボックスで開きます。以前のリリースのアプリにはこのメールボックスだけが表示されます。",
-  "server.settings.experimentalMailboxEmpty": "先にメールボックスを接続してください。",
+  "server.settings.emailMailboxEmpty": "先にメールボックスを接続してください。",
   "server.settings.agentDefaultsTitle": "エージェントのデフォルト",
   "server.settings.threadsCard": "スレッドとタイムゾーン",
   "server.settings.creditsCard": "クレジット",
@@ -695,7 +699,7 @@ export const messages = {
   "server.update.path.container":
     "Docker ホストで新しい OpenBot イメージを pull し、同じデータボリュームでコンテナーを再作成してください。先に実行中の作業が終わるのを待ってください。データを保持するため、既存のボリュームはそのまま残してください。",
   "server.update.path.manual":
-    "このインストールは自分自身を置き換えられません。github.com/nightly-labs/openbot/releases から互換性のあるリリースをインストールするよう、ホストの管理者に依頼してください。既存の OpenBot のデータは残してください。",
+    "このインストールは自分自身を置き換えられません。github.com/openbot-hub/openbot/releases から互換性のあるリリースをインストールするよう、ホストの管理者に依頼してください。既存の OpenBot のデータは残してください。",
   "server.update.path.unavailable":
     "これは開発ビルドです。アップデートを確認するには、インストール済みの OpenBot リリースを使用してください。",
   "server.update.check": "アップデートを確認",
@@ -847,4 +851,35 @@ export const messages = {
   "server.settings.remoteChatContent": "チャットでリモートコンテンツを読み込む",
   "server.settings.remoteChatContentDescription":
     "チャットで、別のサイトからコンテンツを読み込む画像、サイトアイコン、図、ページを表示します。オフのときは、クリックした後にだけ読み込むため、ほかのサイトはチャットが開かれたことを知りません。このサーバーの全員に適用されます。",
+  "server.settings.computerAccessTitle": "このコンピューター",
+  "server.settings.computerAccess": "このコンピューターをエージェントと共有",
+  "server.settings.computerAccessDescription":
+    "このサーバーのエージェントが、依頼に応じてこのコンピューターでコマンドの実行、ファイルの読み書き、ページを開く操作、スクリーンショットの撮影を行えるようになります。使えるのはあなた自身のメッセージだけで、このコンピューターで OpenBot が開いている間だけです。",
+  "server.settings.computerAccessComputerUseDescription":
+    "このサーバーのエージェントは、あなたが頼んだときに、このコンピューターでコマンドの実行、ファイルの読み書き、ページを開く、スクリーンショットの撮影、そして Computer Use でマウスとキーボードによるアプリ操作ができます。使えるのはあなた自身のメッセージだけで、OpenBot がここで開いている間だけです。",
+  "server.settings.computerAccessMode": "承認",
+  "server.settings.computerAccessAsk": "毎回確認",
+  "server.settings.computerAccessFull": "フルアクセス",
+  "server.settings.computerAccessAskDescription":
+    "OpenBot は操作のたびに確認します。共有をオフにするか OpenBot を終了するまで、エージェントを常に許可することもできます。",
+  "server.settings.computerAccessFullDescription":
+    "エージェントは確認なしで操作を行います。信頼できるサーバーでのみ使ってください。そのサーバーを管理する人が、このコンピューターも操作できるようになります。",
+  "server.settings.computerAccessLoadFailed": "コンピューター共有の設定を読み込めませんでした。",
+  "server.computer.approve.title": "エージェントがこのコンピューターを使おうとしています",
+  "server.computer.approve.message": "{server} の {agent} が、このコンピューターで次の操作を求めています:",
+  "server.computer.approve.run": "{folder} でコマンドを実行する:\n\n{command}",
+  "server.computer.approve.readFile": "ファイル {path} を読み取る",
+  "server.computer.approve.writeFile": "ファイル {path} に書き込む:\n\n{text}",
+  "server.computer.approve.appendFile": "ファイル {path} にテキストを追加する:\n\n{text}",
+  "server.computer.approve.listDirectory": "フォルダー {path} の内容を表示する",
+  "server.computer.approve.open": "{target} を開く",
+  "server.computer.approve.screenshot": "メインディスプレイのスクリーンショットを撮る",
+  "server.computer.approve.rename": "このコンピューターの名前を {name} に変更する",
+  "server.computer.approve.computerUse": "このコンピューターのマウス、キーボード、画面を使う: {tool}\n\n{arguments}",
+  "server.computer.approve.deny": "拒否",
+  "server.computer.approve.allow": "許可",
+  "server.computer.approve.always": "このエージェントを常に許可",
+  "server.settings.computerName": "コンピュータ名",
+  "server.settings.computerNameDescription":
+    "エージェントはこのコンピュータをこの名前で呼びます。共有しているすべてのサーバーで同じ名前が表示されます。空にするとシステム名を使います。",
 } as const satisfies PartialTranslation<typeof source>;

@@ -1,4 +1,4 @@
-import { type D1Split, type D1SplitTable, d1SplitTable } from "./d1-split-tables";
+import { type D1Split, type D1SplitTable, d1SplitQueryTables, d1SplitTable } from "./d1-split-tables";
 
 export const HOST_D1_TABLES: readonly D1SplitTable[] = [
   d1SplitTable(
@@ -180,6 +180,8 @@ export const HOST_D1_TABLES: readonly D1SplitTable[] = [
       "move_started_at",
       "move_requested_at",
       "restore_failures",
+      "configuration",
+      "delivery_host",
     ],
   ),
   d1SplitTable("hosting_webhook_deliveries", ["delivery_id"], ["delivery_id", "received_at"]),
@@ -195,6 +197,7 @@ export const HOST_D1_TABLES: readonly D1SplitTable[] = [
       "assign_token_hash",
       "seen_at",
       "prepare_requested_at",
+      "storage_gb",
     ],
   ),
   d1SplitTable(
@@ -250,8 +253,15 @@ const HOST_D1_SUM_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   remote_invites: ["max_uses", "use_count"],
   mobile_connect_links: ["use_count"],
   hosted_servers: ["legacy_member_limits", "storage_tier", "restore_failures"],
+  operator_hosts: ["storage_gb"],
   custom_server_offers: ["amount", "vcpu", "memory_gb", "storage_gb"],
   server_member_limits: ["member_limit"],
 };
 
 export const HOST_D1: D1Split = { prefix: "host", tables: HOST_D1_TABLES, sumColumns: HOST_D1_SUM_COLUMNS };
+
+const HOST_D1_TABLE_NAMES: ReadonlySet<string> = new Set(HOST_D1_TABLES.map((entry) => entry.name));
+
+export function hostD1QueryTables(sql: string): readonly string[] | null {
+  return d1SplitQueryTables(sql, HOST_D1_TABLE_NAMES);
+}

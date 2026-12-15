@@ -366,12 +366,15 @@ export const messages = {
   "server.settings.experimentalCrm": "CRM",
   "server.settings.experimentalCrmDescription":
     "向所有者和管理員顯示 CRM 頁面，允許智慧體讀取 CRM，並同步 Stripe。關閉後資料仍會保留。",
-  "server.settings.experimentalEmail": "郵件",
-  "server.settings.experimentalEmailDescription":
-    "向所有成員顯示郵件頁面，並檢查電子郵件中的新郵件。關閉後帳戶仍會保留。",
-  "server.settings.experimentalEmailDefault": "預設電子郵件",
-  "server.settings.experimentalEmailDefaultDescription": "郵件頁面開啟時顯示此電子郵件。舊版本的應用只顯示此電子郵件。",
-  "server.settings.experimentalMailboxEmpty": "請先連線電子郵件。",
+  "server.settings.backgroundCompaction": "背景壓縮",
+  "server.settings.backgroundCompactionDescription":
+    "Claude 和 Pi 助手會在工作時準備壓縮，這樣長對話無需等待壓縮。每次準備的壓縮都會多一次模型呼叫。",
+  "server.settings.backgroundCompactionLoadFailed": "無法載入該伺服器的背景壓縮設定。",
+  "server.settings.email": "郵件",
+  "server.settings.emailDescription": "向所有成員顯示郵件頁面，並檢查電子郵件中的新郵件。關閉後帳戶仍會保留。",
+  "server.settings.emailDefault": "預設電子郵件",
+  "server.settings.emailDefaultDescription": "郵件頁面開啟時顯示此電子郵件。舊版本的應用只顯示此電子郵件。",
+  "server.settings.emailMailboxEmpty": "請先連線電子郵件。",
   "server.settings.agentDefaultsTitle": "助手預設值",
   "server.settings.threadsCard": "討論串與時區",
   "server.settings.creditsCard": "點數",
@@ -714,7 +717,7 @@ export const messages = {
   "server.update.path.container":
     "在 Docker 主機上，拉取新的 OpenBot 映象，並使用相同的資料卷重新建立容器。請先等待進行中的工作完成。保留現有資料卷即可保住你的資料。",
   "server.update.path.manual":
-    "此安裝無法自行更新。請讓主機管理員從 github.com/nightly-labs/openbot/releases 安裝相容的版本，並保留現有的 OpenBot 資料。",
+    "此安裝無法自行更新。請讓主機管理員從 github.com/openbot-hub/openbot/releases 安裝相容的版本，並保留現有的 OpenBot 資料。",
   "server.update.path.unavailable": "這是開發版本。請使用已安裝的 OpenBot 正式版本來檢查更新。",
   "server.update.check": "檢視有無更新",
   "server.update.start": "空閒後更新",
@@ -856,4 +859,35 @@ export const messages = {
   "server.settings.remoteChatContent": "在聊天中載入遠端內容",
   "server.settings.remoteChatContentDescription":
     "在聊天中顯示會從其他網站載入內容的圖片、網站圖示、圖表和頁面。關閉時，這些內容只有在點選後才會載入，因此其他網站不會知道聊天何時被開啟。此設定適用於此伺服器上的所有人。",
+  "server.settings.computerAccessTitle": "你的電腦",
+  "server.settings.computerAccess": "與助手共享這台電腦",
+  "server.settings.computerAccessDescription":
+    "這樣，該伺服器上的助手就能在你要求時，在這台電腦上執行命令、讀寫檔案、開啟頁面和截圖。只有你自己的訊息可以使用它，並且僅在 OpenBot 在這裡開啟時可用。",
+  "server.settings.computerAccessComputerUseDescription":
+    "當你提出請求時，此伺服器上的代理可以在這台電腦上執行命令、讀寫檔案、開啟頁面、截圖，並透過 Computer Use 用滑鼠和鍵盤操作你的應用。只有你自己的訊息可以使用它，並且僅在 OpenBot 在此處開啟時。",
+  "server.settings.computerAccessMode": "審批",
+  "server.settings.computerAccessAsk": "每次詢問",
+  "server.settings.computerAccessFull": "完全訪問",
+  "server.settings.computerAccessAskDescription":
+    "OpenBot 會在每次操作前詢問你。你可以始終允許某個助手，直到你關閉共享或退出 OpenBot。",
+  "server.settings.computerAccessFullDescription":
+    "助手無需詢問即可執行操作。僅在你信任的伺服器上使用：控制該伺服器的人隨後也能控制這台電腦。",
+  "server.settings.computerAccessLoadFailed": "無法載入電腦共享設定。",
+  "server.computer.approve.title": "助手想要使用這台電腦",
+  "server.computer.approve.message": "{server} 上的 {agent} 想在你的電腦上執行以下操作：",
+  "server.computer.approve.run": "在 {folder} 中執行命令：\n\n{command}",
+  "server.computer.approve.readFile": "讀取檔案 {path}",
+  "server.computer.approve.writeFile": "寫入檔案 {path}：\n\n{text}",
+  "server.computer.approve.appendFile": "向檔案 {path} 新增文字：\n\n{text}",
+  "server.computer.approve.listDirectory": "顯示資料夾 {path} 的內容",
+  "server.computer.approve.open": "開啟 {target}",
+  "server.computer.approve.screenshot": "擷取主顯示器的截圖",
+  "server.computer.approve.rename": "將這台電腦重新命名為 {name}",
+  "server.computer.approve.computerUse": "使用這台電腦的滑鼠、鍵盤和螢幕：{tool}\n\n{arguments}",
+  "server.computer.approve.deny": "不允許",
+  "server.computer.approve.allow": "允許",
+  "server.computer.approve.always": "始終允許該助手",
+  "server.settings.computerName": "電腦名稱",
+  "server.settings.computerNameDescription":
+    "助手用這個名稱稱呼這台電腦。你與之共享的所有伺服器都看到同一個名稱。留空則使用系統名稱。",
 } as const satisfies PartialTranslation<typeof source>;

@@ -10,6 +10,7 @@ export const messages = {
   "mobile.agent.session.unavailable": "O valor salvo {value} não está disponível. Escolha outro valor ou restaure-o.",
   "mobile.agent.session.pending": "As mudanças valem no próximo turno.",
   "mobile.agent.pin.pin": "Fixar",
+  "mobile.agent.pin.pinToTop": "Fixar no topo",
   "mobile.agent.pin.unpin": "Desafixar",
   "mobile.agent.pin.pinInFolder": "Fixar na pasta",
   "mobile.agent.pin.unpinFromFolder": "Desafixar da pasta",
@@ -639,6 +640,10 @@ export const messages = {
   "mobile.agent.add.descriptionPlaceholder":
     "Planejar viagens, comparar alternativas ou ajudar nas tarefas do dia a dia.",
   "mobile.agent.add.nameRequired": "Informe um nome para este agente.",
+  "mobile.agent.add.providerSetupTitle": "Configure um provedor primeiro",
+  "mobile.agent.add.providerSetupManage": "Abra Provedores para configurá-lo e crie o agente de novo.",
+  "mobile.agent.add.providerSetupAsk": "Peça ao proprietário do servidor para configurá-lo e tente de novo.",
+  "mobile.agent.add.openProviders": "Abrir Provedores",
   "mobile.agent.edit.loading": "Carregando o agente…",
   "mobile.agent.edit.gone": "Este agente não está mais disponível neste anfitrião.",
   "mobile.agent.edit.failed": "Não foi possível atualizar este agente.",

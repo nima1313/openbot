@@ -244,8 +244,13 @@ function hashText(text: string): string {
 
 /** A finished session wakes its owner once per (receipt, summary): review -> idle with nothing new is no news. */
 function finishedPrint(state: SessionState): string {
+  // No summary (15 Dec: 12 of 22 sessions ended idle without one): the turn's last write marks the result.
+  if (!state.summary && !state.receipt) return `|t${state.updatedAt ?? 0}`;
   return `${state.receipt ?? ""}|${hashText(state.summary ?? "")}`;
 }
+/** A turn that ended without writing a summary still finished, once it ran this long and is recent. */
+const NO_SUMMARY_MIN_MS = 60_000;
+const NO_SUMMARY_MAX_AGE_MS = 24 * 60 * 60_000;
 const NEEDS_YOU = new Set(["needs-you", "blocked"]);
 
 export class StudioBridge {
@@ -621,10 +626,16 @@ export class StudioBridge {
       // its result; the job's outcome comes as a later change. Older remotes don't report agents: any running work.
       const turnRunning = state.work?.agents == null ? running : state.work.agents > 0;
       // Quiet jobs still due (CI waits that end without a turn): the final result comes with them, so wait for it.
+      // A turn that wrote no summary also ended (15 Dec: TosanAgent, Trace Engineer and Trace Researcher sessions
+      // went idle with only their final answer and their owners were never told).
+      const noSummary =
+        !state.summary &&
+        updated > (state.createdAt ?? 0) + NO_SUMMARY_MIN_MS &&
+        this.#now() - updated < NO_SUMMARY_MAX_AGE_MS;
       const finished =
         !turnRunning &&
         FINISHED.has(String(state.status)) &&
-        Boolean(state.summary) &&
+        (Boolean(state.summary) || noSummary) &&
         !(state.work?.pendingResults ?? 0);
       const print = finishedPrint(state);
       const known = this.#state.finished[sid];
@@ -645,6 +656,7 @@ export class StudioBridge {
           if (!this.#settled(sid, "finished", print)) continue;
           this.#state.finished[sid] = print;
           delete this.#state.attention[sid];
+          if (!state.summary) this.#log(`${account}: no-summary ${sid} -> finished`);
           await this.#wake(agent, account, sid, "finished", state, live);
         } else if (this.#state.pending?.[sid]?.event === "finished") delete this.#state.pending[sid];
         continue;

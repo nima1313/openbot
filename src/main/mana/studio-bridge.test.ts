@@ -183,6 +183,25 @@ describe("Mana Studio bridge", () => {
     expect(t.woken).toHaveLength(1);
   });
 
+  it("wakes the owner when a turn ends without a summary (15 Dec: 12 of 22 sessions never woke)", async () => {
+    const t = setup("live");
+    const owners = { s1: ["Trace Engineer"], s2: ["Trace Engineer"] };
+    const created = 1_800_000_000_000 - 300_000;
+    const s = (status: string, updatedAt: number) => ({
+      status,
+      updatedAt,
+      createdAt: created,
+      work: { state: "complete" },
+    });
+    // s2 has just been created and is idle before its turn starts: no wake.
+    const fresh = { status: "idle", updatedAt: created + 2_000, createdAt: created, work: { state: "complete" } };
+    await t.settle("nima", snap({ owners, sessions: { s1: s("working", created + 60_000) } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: s("idle", created + 241_000), s2: fresh } }));
+    await t.settle("nima", snap({ owners, sessions: { s1: s("idle", created + 241_000), s2: fresh } }));
+    expect(t.woken.map((w) => [w.payload.session, w.payload.event])).toEqual([["s1", "finished"]]);
+    expect(t.lines.some((l) => l.includes("no-summary s1"))).toBe(true);
+  });
+
   it("wakes the owner when its session waits on Nima without a question card", async () => {
     const t = setup("live");
     const owners = { s1: ["Trace Engineer"] };

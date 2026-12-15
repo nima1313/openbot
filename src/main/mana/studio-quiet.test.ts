@@ -1,0 +1,232 @@
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import type { ManaStudioArgs } from "../../backend/agent/mana-studio-tool";
+import { type ServerCard, type Snapshot, StudioBridge, type StudioBridgeHost } from "./studio-bridge";
+import { StudioTool } from "./studio-tool";
+
+/** Quiet Studio (14 Dec 2026): pending quiet results, the event capsule, answered asks, the model gate, handoff. */
+
+const argsSchema = z.looseObject({
+  session: z.string().optional(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  brief: z.string().optional(),
+  approval: z.object({ by: z.string(), ref: z.string() }).optional(),
+});
+type Args = z.infer<typeof argsSchema>;
+const payloadSchema = z.looseObject({
+  event: z.string(),
+  action: z.string().optional(),
+  decision: z.string().optional(),
+});
+type Call = { account: string; command: string; args: Args };
+type Answers = { [command: string]: ((args: Args) => object) | undefined };
+
+function setup(answers: Answers = {}) {
+  const home = mkdtempSync(join(tmpdir(), "mana-quiet-"));
+  mkdirSync(join(home, "mana-bridge"), { recursive: true });
+  mkdirSync(join(home, "gateway-state"), { recursive: true });
+  mkdirSync(join(home, "home/OpenBot/Shared/studio"), { recursive: true });
+  writeFileSync(join(home, "mana-bridge/mode"), "live");
+  writeFileSync(join(home, "gateway-state/credits.json"), JSON.stringify({ order: ["nima2"] }));
+  writeFileSync(join(home, "home/OpenBot/Shared/studio/session-accounts.json"), "{}");
+  const posted: { agentId: string; key: string; card: ServerCard; respond: (r: unknown) => void }[] = [];
+  const woken: { agentId: string; payload: z.infer<typeof payloadSchema> }[] = [];
+  const calls: Call[] = [];
+  const host: StudioBridgeHost = {
+    agents: () => [{ id: "a-trace", name: "Trace Engineer" }],
+    postCard: (agentId, key, card, respond) => {
+      posted.push({ agentId, key, card, respond });
+      return true;
+    },
+    closeCard: () => {},
+    wake: async (agentId, _n, _i, payload) => {
+      woken.push({ agentId, payload: payloadSchema.parse(JSON.parse(payload)) });
+    },
+  };
+  const hub = {
+    shell: async (account: string, cmd: string) => {
+      if (cmd.startsWith("cat ") || cmd.startsWith("mkdir")) return { code: 0, stdout: "ok\n", stderr: "" };
+      const [, command = "", arg = ""] = cmd.match(/bridge_remote\.py (\S+) (\S+)/u) ?? [];
+      const args = argsSchema.parse(JSON.parse(Buffer.from(arg, "base64").toString()));
+      calls.push({ account, command, args });
+      const answer =
+        answers[command]?.(args) ??
+        (command === "projects"
+          ? { device: "cloud", projects: [{ slug: "trace-cloud", name: "trace", machine: "cloud" }] }
+          : command === "usage"
+            ? { ok: true, used: 0 }
+            : command === "status"
+              ? { ok: true, receipt: null, work: {}, recent: [] }
+              : { ok: true, session: "snewsession01" });
+      return { code: 0, stdout: `${JSON.stringify(answer)}\n`, stderr: "" };
+    },
+  };
+  let clock = 1_800_000_000_000;
+  const bridge = new StudioBridge({
+    hub,
+    host,
+    home,
+    log: () => {},
+    now: () => clock,
+    nothingChance: async () => null,
+  });
+  const tool = new StudioTool(bridge, { home, now: () => clock });
+  const call = (args: ManaStudioArgs) => tool.call({ agentId: "a-trace", agentName: "Trace Engineer", args });
+  const settle = async (s: Snapshot) => {
+    await bridge.handle("nima", s);
+    clock += 11 * 60_000;
+    await bridge.handle("nima", s);
+  };
+  const snap = (part: Partial<Snapshot>): Snapshot => ({
+    sig: "s",
+    cards: [],
+    asks: [],
+    sessions: {},
+    owners: {},
+    ...part,
+  });
+  return { home, bridge, tool, call, posted, woken, calls, settle, snap, tick: (ms: number) => (clock += ms) };
+}
+
+const answer = (actionId: string) => ({ contentItems: [{ text: JSON.stringify({ status: "answered", actionId }) }] });
+
+describe("quiet Studio: bridge", () => {
+  it("holds 'finished' while quiet results are pending, then wakes once with todos, model and effort", async () => {
+    const t = setup();
+    const owners = { s1: ["Trace Engineer"] };
+    const row = (status: string, pendingResults: number) => ({
+      status,
+      updatedAt: 20_000,
+      createdAt: 1,
+      summary: "PR #9 open, CI running",
+      model: "anthropic/claude-sonnet-5-5",
+      effort: "medium",
+      todos: [{ content: "merge on green", status: "in_progress" }],
+      work: { state: "complete", active: 0, agents: 0, jobs: 1, pendingResults },
+    });
+    await t.settle(t.snap({ owners, sessions: { s1: row("working", 0) } }));
+    await t.settle(t.snap({ owners, sessions: { s1: row("idle", 1) } }));
+    expect(t.woken).toHaveLength(0);
+    await t.settle(t.snap({ owners, sessions: { s1: row("idle", 0) } }));
+    expect(t.woken).toHaveLength(1);
+    expect(t.woken[0]?.payload).toMatchObject({
+      event: "finished",
+      model: "anthropic/claude-sonnet-5-5",
+      effort: "medium",
+      todos: [{ content: "merge on green", status: "in_progress" }],
+    });
+  });
+
+  it("never shows an answered question again within 24 h, also after a restart", async () => {
+    const t = setup();
+    const s = t.snap({
+      asks: [{ ask: "k1", session: "s1", kind: "question", owners: ["Trace Engineer"], question: "Go?" }],
+    });
+    await t.bridge.handle("nima", s);
+    expect(t.posted).toHaveLength(1);
+    await t.posted[0]?.card.confirmed?.run();
+    await t.bridge.handle("nima", t.snap({}));
+    await t.bridge.handle("nima", s);
+    expect(t.posted).toHaveLength(1);
+    const again = new StudioBridge({
+      hub: { shell: async () => ({ code: 0, stdout: "{}\n", stderr: "" }) },
+      host: {
+        agents: () => [{ id: "a-trace", name: "Trace Engineer" }],
+        postCard: (agentId, key, card, respond) => {
+          t.posted.push({ agentId, key, card, respond });
+          return true;
+        },
+        closeCard: () => {},
+        wake: async () => {},
+      },
+      home: t.home,
+      log: () => {},
+      now: () => 1_800_000_000_000 + 60_000,
+    });
+    await again.handle("nima", s);
+    expect(t.posted).toHaveLength(1);
+  });
+});
+
+describe("quiet Studio: mana_studio", () => {
+  const gated = { ok: false, approval: "needed", error: "needs Nima's yes: effort max" };
+
+  it("start with a gated effort shows Nima a card, runs nothing, and runs the start on his yes", async () => {
+    const t = setup({ start: (args) => (args.approval ? { ok: true, session: "sgated000001" } : gated) });
+    const res = await t.call({
+      action: "start",
+      project: "trace-cloud",
+      title: "Hard bug",
+      text: "Brief.",
+      effort: "max",
+    });
+    expect(res).toMatchObject({ ok: false, approval: "pending" });
+    expect(String(res.error)).toContain("A card is in your chat; nothing ran");
+    expect(t.posted).toHaveLength(1);
+    expect(t.posted[0]?.card.spec).toMatchObject({ type: "confirm", danger: true });
+    expect(t.bridge.owners().sgated000001).toBeUndefined();
+    await t.posted[0]?.card.confirmed?.run();
+    const starts = t.calls.filter((c) => c.command === "start");
+    expect(starts.at(-1)?.args).toMatchObject({ effort: "max", approval: { by: "nima" } });
+    expect(t.bridge.owners().sgated000001).toMatchObject({ agentId: "a-trace" });
+    expect(t.woken.at(-1)?.payload).toMatchObject({ event: "approval", action: "start", decision: "yes" });
+  });
+
+  it("Nima's no wakes the caller and runs nothing", async () => {
+    const t = setup({ "set-model": () => gated });
+    t.bridge.updateOwners((o) => {
+      o.sowned000001 = { agentId: "a-trace", agent: "Trace Engineer", account: "nima2" };
+    });
+    const res = await t.call({ action: "set_model", session: "sowned000001", effort: "max" });
+    expect(res).toMatchObject({ approval: "pending" });
+    t.posted[0]?.respond(answer("reject"));
+    await vi.waitFor(() => expect(t.woken.at(-1)?.payload).toMatchObject({ event: "approval", decision: "no" }));
+    expect(t.calls.filter((c) => c.command === "set-model")).toHaveLength(1);
+  });
+
+  it("set_model passes model and effort for the owner only", async () => {
+    const t = setup({ "set-model": (a) => ({ ok: true, session: a.session, model: a.model, effort: a.effort }) });
+    t.bridge.updateOwners((o) => {
+      o.sowned000001 = { agentId: "a-trace", agent: "Trace Engineer", account: "nima2" };
+      o.sother000001 = { agentId: "a-other", agent: "Other", account: "nima2" };
+    });
+    const res = await t.call({
+      action: "set_model",
+      session: "sowned000001",
+      model: "anthropic/claude-haiku-5-5",
+      effort: "low",
+    });
+    expect(res).toMatchObject({ ok: true, account: "nima2", effort: "low" });
+    expect(await t.call({ action: "set_model", session: "sother000001", effort: "low" })).toMatchObject({ ok: false });
+    expect(await t.call({ action: "set_model", session: "sowned000001" })).toMatchObject({ ok: false });
+  });
+
+  it("handoff starts the next job in a fresh session, owned by the caller, with the standing approvals", async () => {
+    const t = setup({
+      handoff: () => ({ ok: true, session: "snext0000001", handedOffFrom: "sowned000001", oldArchived: true }),
+    });
+    t.bridge.updateOwners((o) => {
+      o.sowned000001 = {
+        agentId: "a-trace",
+        agent: "Trace Engineer",
+        account: "nima2",
+        project: "trace-cloud",
+        title: "E2E",
+      };
+    });
+    const res = await t.call({ action: "handoff", session: "sowned000001", text: "Add the console page." });
+    expect(res).toMatchObject({ ok: true, session: "snext0000001", oldArchived: true, account: "nima2" });
+    const sent = t.calls.find((c) => c.command === "handoff");
+    expect(sent?.account).toBe("nima2");
+    expect(String(sent?.args.brief)).toContain("approval-policy.md");
+    expect(t.bridge.owners().snext0000001).toMatchObject({
+      agentId: "a-trace",
+      account: "nima2",
+      project: "trace-cloud",
+    });
+  });
+});

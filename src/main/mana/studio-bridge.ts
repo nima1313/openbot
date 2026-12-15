@@ -46,7 +46,9 @@ const EVENTS_ROUTINE_INSTRUCTION = [
   "A Mana Studio session you own changed. OpenBot's Mana bridge sent this; no agent relayed it.",
   "Read the event below. finished: the event carries the session's result (summary, receipt and its last message);",
   "report it to Nima the way your task asked, or continue your plan. Call mana_studio status only when something you",
-  "need is not in the event. needs-attention: tell Nima what the session needs, in one or two lines.",
+  "need is not in the event (it also carries the session's open todos, model and effort). needs-attention: tell Nima",
+  "what the session needs, in one or two lines. approval: Nima answered your model or effort card; the event says",
+  "whether the call ran and its result.",
   "Questions and permission cards for Nima already show as cards in your chat: never answer them yourself.",
   "Do not poll or sleep; you are woken again when something changes.",
 ].join(" ");
@@ -64,6 +66,8 @@ const SETTLE_MS = 2 * 60_000;
 const JEV_SKIP_AT = 0.9;
 const GAP_MS = 10 * 60_000;
 const MAX_WAIT_MS = 30 * 60_000;
+/** An answered question is never shown again for this long, even when Studio reports it once more. */
+const ANSWERED_KEEP_MS = 24 * 60 * 60_000;
 
 export interface BridgeAgent {
   id: string;
@@ -99,8 +103,17 @@ const sessionStateSchema = z.object({
       agents: z.number().nullish(),
       jobs: z.number().nullish(),
       approvals: z.number().nullish(),
+      /** Quiet jobs (Studio 1.0.6) whose result is still to come: "finished" waits for them. */
+      pendingResults: z.number().nullish(),
     })
     .optional(),
+  todos: z
+    .array(z.object({ content: z.string().catch(""), status: z.string().nullish() }))
+    .nullish()
+    .catch(null),
+  model: z.string().nullish(),
+  effort: z.string().nullish(),
+  lastQuiet: z.record(z.string(), z.unknown()).nullish().catch(null),
 });
 export type SessionState = z.infer<typeof sessionStateSchema>;
 
@@ -169,6 +182,8 @@ const bridgeStateSchema = z.object({
   lastWake: z.record(z.string(), z.number()).catch({}),
   /** Per session: the last event its owner saw or Jev judged (for Jev's "repeats what it saw"). */
   told: z.record(z.string(), z.string()).catch({}),
+  /** Ask id -> when it was answered here; kept ANSWERED_KEEP_MS and across restarts. */
+  answeredAsks: z.record(z.string(), z.number()).catch({}),
 });
 type BridgeState = z.infer<typeof bridgeStateSchema>;
 
@@ -495,6 +510,8 @@ export class StudioBridge {
       const key = `ask:${ask.ask}`;
       seenKeys.add(key);
       if (this.#done(key, live)) continue;
+      const answeredAt = this.#state.answeredAsks?.[ask.ask];
+      if (answeredAt !== undefined && this.#now() - answeredAt < ANSWERED_KEEP_MS) continue;
       const agent = this.#agentFor(ask.owners);
       if (!agent) continue;
       const decision = ask.kind === "decision" ? decisionCardSpec(ask) : null;
@@ -570,7 +587,12 @@ export class StudioBridge {
       // The session's own turn. Background jobs (a CI watcher) don't hold back "finished": the turn ended and wrote
       // its result; the job's outcome comes as a later change. Older remotes don't report agents: any running work.
       const turnRunning = state.work?.agents == null ? running : state.work.agents > 0;
-      const finished = !turnRunning && FINISHED.has(String(state.status)) && Boolean(state.summary);
+      // Quiet jobs still due (CI waits that end without a turn): the final result comes with them, so wait for it.
+      const finished =
+        !turnRunning &&
+        FINISHED.has(String(state.status)) &&
+        Boolean(state.summary) &&
+        !(state.work?.pendingResults ?? 0);
       const print = finishedPrint(state);
       const known = this.#state.finished[sid];
       if (known === undefined || typeof known === "number") {
@@ -669,7 +691,62 @@ export class StudioBridge {
   #markAnswered(key: string): void {
     const shown = this.#state.shown[key];
     if (shown) shown.answered = true;
+    if (shown?.kind === "ask") {
+      const now = this.#now();
+      this.#state.answeredAsks ??= {};
+      this.#state.answeredAsks[shown.id] = now;
+      for (const [id, at] of Object.entries(this.#state.answeredAsks))
+        if (now - at >= ANSWERED_KEEP_MS) delete this.#state.answeredAsks[id];
+    }
     this.#save();
+  }
+
+  /**
+   * A card for Nima in an agent's chat (the mana_studio model gate): his press of approve runs `run` and wakes the
+   * agent with its result; reject wakes it with "no". Nothing runs before his answer.
+   */
+  requestApproval(
+    agentId: string,
+    key: string,
+    spec: UiBlockSpec,
+    action: string,
+    run: () => Promise<unknown>,
+  ): boolean {
+    const wakeWith = async (body: { decision: "yes" | "no"; result?: unknown; note?: string }) => {
+      try {
+        await this.#host.wake(
+          agentId,
+          EVENTS_ROUTINE_NAME,
+          EVENTS_ROUTINE_INSTRUCTION,
+          JSON.stringify({ event: "approval", action, ...body }),
+        );
+      } catch (error) {
+        this.#log(`approval wake failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    };
+    return this.#host.postCard(
+      agentId,
+      `approval:${key}`,
+      {
+        blockId: blockIdFor("mana-gate", key),
+        spec,
+        confirmed: {
+          actionId: CARD_APPROVE,
+          run: async () => {
+            const result = await run();
+            this.#log(`approval ${key} yes -> ${JSON.stringify(result).slice(0, 200)}`);
+            await wakeWith({ decision: "yes", result });
+            return { result: "ran" };
+          },
+        },
+      },
+      (answer) => {
+        const read = readCardAnswer(answer);
+        if (!read || read.actionId === CARD_APPROVE) return;
+        this.#log(`approval ${key} ${read.actionId}`);
+        void wakeWith({ decision: "no", note: read.text || "Nima said no; nothing ran." });
+      },
+    );
   }
 
   async #wake(
@@ -698,6 +775,11 @@ export class StudioBridge {
       ...(why.length ? { why } : {}),
       summary: state.summary,
       receipt: state.receipt ?? null,
+      ...(state.todos?.length ? { todos: state.todos } : {}),
+      ...(state.model ? { model: state.model } : {}),
+      ...(state.effort ? { effort: state.effort } : {}),
+      ...(state.lastQuiet ? { lastQuiet: state.lastQuiet } : {}),
+      ...(state.work?.pendingResults ? { pendingResults: state.work.pendingResults } : {}),
       ...(result ? { result } : {}),
     });
     try {
@@ -733,7 +815,7 @@ export class StudioBridge {
     try {
       return bridgeStateSchema.parse(JSON.parse(readFileSync(join(this.#dir, "state.json"), "utf8")));
     } catch {
-      return { boot: 0, finished: {}, attention: {}, shown: {}, pending: {}, lastWake: {}, told: {} };
+      return { boot: 0, finished: {}, attention: {}, shown: {}, pending: {}, lastWake: {}, told: {}, answeredAsks: {} };
     }
   }
 

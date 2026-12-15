@@ -1,8 +1,12 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { type ServerCard, type Snapshot, StudioBridge, type StudioBridgeHost } from "./studio-bridge";
+
+const payloadSchema = z.looseObject({ event: z.string().optional(), session: z.string().optional() });
+const relayedSchema = z.looseObject({ ask: z.string(), action: z.string(), text: z.string() });
 
 const AGENTS = [
   { id: "a-trace", name: "Trace Engineer" },
@@ -13,7 +17,7 @@ const AGENTS = [
 function setup(
   mode: "live" | "shadow" | null,
   routing: Record<string, string> = {},
-  state?: object,
+  state?: unknown,
   nothingChance: (s: Record<string, string>) => Promise<number | null> = async () => null,
 ) {
   const home = mkdtempSync(join(tmpdir(), "mana-bridge-"));
@@ -24,7 +28,7 @@ function setup(
   writeFileSync(join(home, "home/OpenBot/Shared/studio/session-accounts.json"), JSON.stringify(routing));
   const posted: { agentId: string; key: string; card: ServerCard; respond: (r: unknown) => void }[] = [];
   const closed: { key: string; outcome: string }[] = [];
-  const woken: { agentId: string; payload: Record<string, unknown> }[] = [];
+  const woken: { agentId: string; payload: z.infer<typeof payloadSchema> }[] = [];
   const shells: { account: string; cmd: string }[] = [];
   const host: StudioBridgeHost = {
     agents: () => AGENTS,
@@ -34,7 +38,7 @@ function setup(
     },
     closeCard: (key, outcome) => closed.push({ key, outcome }),
     wake: async (agentId, _name, _instruction, payload) => {
-      woken.push({ agentId, payload: JSON.parse(payload) as Record<string, unknown> });
+      woken.push({ agentId, payload: payloadSchema.parse(JSON.parse(payload)) });
     },
   };
   let clock = 1_800_000_000_000;
@@ -154,12 +158,9 @@ describe("Mana Studio bridge", () => {
     t.posted[0]?.respond({
       contentItems: [{ text: JSON.stringify({ status: "answered", actionId: "_text", text: "the second one" }) }],
     });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await vi.waitFor(() => expect(t.shells.some((s) => s.cmd.includes("answer-ask"))).toBe(true));
     const relayed = t.shells.find((s) => s.cmd.includes("answer-ask"));
-    const arg = JSON.parse(Buffer.from(relayed?.cmd.split(" ").pop() ?? "", "base64").toString()) as Record<
-      string,
-      unknown
-    >;
+    const arg = relayedSchema.parse(JSON.parse(Buffer.from(relayed?.cmd.split(" ").pop() ?? "", "base64").toString()));
     expect(arg).toMatchObject({ ask: "q2", action: "_text", text: "the second one" });
   });
 
@@ -274,7 +275,9 @@ describe("Mana Studio bridge", () => {
     await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("working") } }));
     await t.bridge.handle("nima", snap({ owners, sessions: { s1: s("blocked") } }));
     t.tick(20_000);
-    const asks = [{ ask: "q1", session: "s1", kind: "question", owners: ["Trace Engineer"], question: "Go ahead?" }];
+    const asks = [
+      { ask: "q1", session: "s1", kind: "question" as const, owners: ["Trace Engineer"], question: "Go ahead?" },
+    ];
     await t.bridge.handle("nima", snap({ owners, asks, sessions: { s1: s("blocked") } }));
     t.tick(5 * 60_000);
     await t.bridge.handle("nima", snap({ owners, asks, sessions: { s1: s("blocked") } }));
@@ -333,7 +336,8 @@ describe("Mana Studio bridge", () => {
     const asked: Record<string, string>[] = [];
     const t = setup("live", {}, undefined, async (s) => {
       asked.push(s);
-      return s.summary.startsWith("unsure") ? 0.6 : s.summary.startsWith("down") ? null : 0.97;
+      const summary = s.summary ?? "";
+      return summary.startsWith("unsure") ? 0.6 : summary.startsWith("down") ? null : 0.97;
     });
     const owners = { s1: ["Trace Engineer"], s2: ["Trace Engineer"], s3: ["Trace Engineer"], s4: ["Trace Engineer"] };
     const s = (status: string, summary: string) => ({

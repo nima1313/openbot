@@ -269,6 +269,7 @@ import {
   DEFAULT_MEDIA_APPROVAL_CREDITS,
 } from "./agent/credit-media-tools";
 import { CustomEndpoints, MODEL_REMOVED_RETURN_CAUSE, toEndpointChangeFailed } from "./agent/custom-endpoints";
+import type { AgentCustomWidgets } from "./agent/custom-widget-tools";
 import type { AgentDashboardPages } from "./agent/dashboard-page-tools";
 import type { AgentDashboard } from "./agent/dashboard-tools";
 import { requestPreview, type TagReferenceSource } from "./agent/delivery-content";
@@ -303,6 +304,7 @@ import type { AgentLibraryFolders } from "./agent/library-folder-tools";
 import { LiveVoice, type LiveVoiceOwner, type LiveVoiceRelayed, type LiveVoiceReply } from "./agent/live-voice";
 import { MailboxSync } from "./agent/mailbox-sync";
 import { type GitHubConnectorSource, McpGateway, type TestMcpServerOptions } from "./agent/mcp-gateway";
+import { isMcpTaskSender } from "./agent/mcp-task-access";
 import { agentFallbackMcpServers, type MarketplaceAppServer, mcpServersFromGateway } from "./agent/mcp-tools";
 import { MemoryHold } from "./agent/memory-hold";
 import { MEMORY_REVIEW_MESSAGES, MemoryReview } from "./agent/memory-review";
@@ -610,6 +612,7 @@ export interface AgentServiceOptions {
   libraryFolders?: AgentLibraryFolders | null;
   dashboard?: AgentDashboard | null;
   dashboardPages?: AgentDashboardPages | null;
+  customWidgets?: AgentCustomWidgets | null;
   credentials?: ProviderClientContext;
   offProviders?: readonly AgentProvider[];
   providerAccounts?: ProviderAccountStore;
@@ -670,7 +673,11 @@ const LIVE_VOICE_RELAYED_LIMIT = 50;
 const FROM_CHROME_LIMIT = 200;
 const CLOSED_QUESTION_NOTE_LIMIT = 200;
 
-function userSendKey(sender: ConversationMessageSender | undefined, agentId: string, clientMessageId: string): string {
+export function userSendKey(
+  sender: ConversationMessageSender | undefined,
+  agentId: string,
+  clientMessageId: string,
+): string {
   return `user-send:${createHash("sha256")
     .update(JSON.stringify([sender?.id ?? null, agentId, clientMessageId]))
     .digest("hex")}`;
@@ -817,6 +824,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
   readonly #libraryFolders: AgentLibraryFolders | null;
   readonly #dashboard: AgentDashboard | null;
   readonly #dashboardPages: AgentDashboardPages | null;
+  readonly #customWidgets: AgentCustomWidgets | null;
   readonly #localSkillTools: (() => LocalSkillTools) | undefined;
   readonly #routineFlowTools: (() => RoutineFlowTools) | undefined;
   readonly #workflowTools: (() => WorkflowTools) | undefined;
@@ -865,6 +873,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       libraryFolders = null,
       dashboard = null,
       dashboardPages = null,
+      customWidgets = null,
       credentials = NO_PROVIDER_CREDENTIALS,
       localSkillTools,
       routineFlowTools,
@@ -916,6 +925,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     this.#libraryFolders = libraryFolders;
     this.#dashboard = dashboard;
     this.#dashboardPages = dashboardPages;
+    this.#customWidgets = customWidgets;
     this.#profileSave = new ProfileSave(store, {
       create: (input, configure, sender) =>
         this.createAgent(
@@ -1739,6 +1749,10 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       skillRevision: () => options.skillLearning?.() === "automatic",
       sectionTeammates: (agentId) => this.sectionTeammates(agentId),
       channelThread: (threadId) => this.channels.store.channelForThread(threadId) !== null,
+      mcpTaskThread: (threadId) => {
+        const taskId = this.#tasks.taskForThread(threadId);
+        return !!taskId && mailbox.taskHasSender(taskId, isMcpTaskSender);
+      },
       branchThread: (threadId) => this.#tasks.isBranchThread(threadId),
       importedHistory: (threadId) => store.database.threadHasEvent(threadId, HISTORY_IMPORTED_EVENT),
       ...(approvalAutomation === undefined
@@ -2397,7 +2411,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
         poolMovesOffAccount: (agentId) => this.#poolMovesOffAccount(agentId),
         mayContinueOnBackup: (agentId) => this.#mayContinueStoppedWork(agentId),
         requeueChannelDelivery: (deliveryId, continueWork) => this.#requeueChannelDelivery(deliveryId, continueWork),
-        keepChannelDelivery: (deliveryId) => this.channels.keepForRetry(deliveryId),
+        keepChannelDelivery: (deliveryId, costUsd) => this.channels.keepForRetry(deliveryId, costUsd),
         quietRoutineDelivery: (deliveryId) => this.#routines.quietRunForDelivery(deliveryId),
         routineRunEndedQuiet: (turnId) => {
           this.#tools.endQuietRoutineRun(turnId);
@@ -2546,6 +2560,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       libraryFolders: this.#libraryFolders,
       dashboard: this.#dashboard,
       dashboardPages: this.#dashboardPages,
+      customWidgets: this.#customWidgets,
       ...(this.#localSkillTools === undefined ? {} : { localSkillTools: this.#localSkillTools }),
       ...(this.#routineFlowTools === undefined ? {} : { routineFlowTools: this.#routineFlowTools }),
       ...(this.#workflowTools === undefined ? {} : { workflowTools: this.#workflowTools }),
@@ -2953,6 +2968,12 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
 
   getLocalAttention(agentId: string) {
     return this.#attention.localAttention(agentId);
+  }
+
+  taskWaitsForPerson(agentId: string, taskId: string, turnId?: string): boolean {
+    const task = this.#tasks.require(agentId, taskId);
+    const active = turnId ?? this.#conversation.loadedExecutionSnapshot(task.threadId)?.activeTurnId;
+    return Boolean(active && this.#attention.hasAttentionForTurn(task.threadId, active));
   }
 
   respondToLocalAttention(agentId: string, input: LocalAttentionResponse): Effect.Effect<void, AgentLifecycleFailed> {
@@ -3567,6 +3588,10 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
 
   notifyDashboardPagesChanged(): void {
     this.#emit({ type: "dashboard-pages-changed" });
+  }
+
+  notifyCustomWidgetsChanged(): void {
+    this.#emit({ type: "custom-widgets-changed" });
   }
 
   notifyWorkflowFoldersChanged(): void {
@@ -4444,7 +4469,11 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
 
   readonly createAgentProfile = Effect.fn("AgentService.createAgentProfile")(function* (
     this: AgentService,
-    input: Omit<CreateAgentInput, "initialMessage"> & { title?: string; startOnRunnableProvider?: boolean },
+    input: Omit<CreateAgentInput, "initialMessage"> & {
+      title?: string;
+      startOnRunnableProvider?: boolean;
+      workspaceOnly?: boolean;
+    },
   ) {
     let agent = yield* this.#store
       .createAgent(input)
@@ -6374,6 +6403,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
           this.#libraryFolders?.removeAgent(agentId) ?? Effect.void,
           this.#dashboard?.removeAgent(agentId) ?? Effect.void,
           this.#dashboardPages?.removeAgent(agentId) ?? Effect.void,
+          this.#customWidgets?.removeAgent(agentId) ?? Effect.void,
         ]).pipe(
           Effect.catch((failure) =>
             Effect.sync(() =>
@@ -8594,9 +8624,10 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       targetThreadId !== null &&
       waitingTurnId !== null &&
       this.#attention.asksUserInTurn(agent.id, targetThreadId, waitingTurnId);
+    const spoken = relayed !== undefined || input.spoken === true;
     if (targetThreadId) {
       if (!welcome && !agentSetup && !lateAnswer)
-        this.#attention.closeDetachedForUserMessage(agent.id, targetThreadId, privileged);
+        this.#attention.closeDetachedForUserMessage(agent.id, targetThreadId, privileged, spoken);
       this.#noteClosedQuestions(
         delivery.delivery.id,
         targetThreadId,
@@ -8606,7 +8637,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     const releaseQuestions = Effect.sync(() => {
       if (!targetThreadId) return;
       if (waitingTurnId && !this.#stopHolds(agent.id, task?.taskId ?? null, waitingTurnId))
-        this.#attention.releaseForUserMessage(agent.id, targetThreadId, waitingTurnId, privileged);
+        this.#attention.releaseForUserMessage(agent.id, targetThreadId, waitingTurnId, privileged, spoken);
     });
     const openWelcome =
       !task && !welcome && !agentSetup && !lateAnswer && !answersQuestion && delivery.delivery.sender.kind === "user"

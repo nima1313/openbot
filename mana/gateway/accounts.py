@@ -81,10 +81,17 @@ def provider(name):
     return mana_router.provider(name) if acct == LOCAL else Pass(acct, "router:" + name)
 
 
+def disabled():
+    """Accounts switched off in accounts.json {"disabled": [...]} (Nima, 14 Dec 2026): no model calls at all, also not
+    as failover; a call pinned to one goes through the spread instead."""
+    return set(settings().get("disabled") or [])
+
+
 def known():
     """Accounts that can take model calls, in spread order."""
     _load()
     have = [LOCAL] + [a for a, d in _accounts.items() if a != LOCAL and any(k.startswith("router:") for k in d.get("passes", {}))]
+    have = [a for a in have if a not in disabled()]
     order = [a for a in settings().get("order", []) if a in have]
     return order + [a for a in have if a not in order]
 
@@ -93,12 +100,28 @@ def names():
     return {a: (_accounts.get(a) or {}).get("name") or a for a in known()}
 
 
-def candidates(pinned=None):
+def has_provider(acct, name):
+    """True when this account can reach router provider <name> (its helper pushed the pass 'router:<name>')."""
+    _load()
+    if acct == LOCAL:
+        try:
+            mana_router.provider(name).url
+            return True
+        except Exception:
+            return False
+    p = (_accounts.get(acct) or {}).get("passes", {}).get("router:" + name)
+    return bool(p) and p["expires_at"] > time.time()
+
+
+def candidates(pinned=None, provider_name=None):
+    """Accounts to try, in order. With provider_name, only accounts that hold that router pass (Gemini is newer than
+    the other passes, so an account without it is skipped instead of failing over and resting for every model)."""
     if pinned:
         return [pinned]
+    pool = [a for a in known() if not provider_name or has_provider(a, provider_name)]
     now = time.time()
-    awake = [a for a in known() if _rest.get(a, (0,))[0] <= now]
-    return awake or known()          # everyone resting: try them all anyway
+    awake = [a for a in pool if _rest.get(a, (0,))[0] <= now]
+    return awake or pool             # everyone resting: try them all anyway
 
 
 def transient(status, text):
@@ -128,7 +151,7 @@ def rest(acct, reason):
 
 def status():
     now = time.time()
-    return {"local": LOCAL, "order": known(), "names": names(), "hub": bool(HUB_URL),
+    return {"local": LOCAL, "order": known(), "disabled": sorted(disabled()), "names": names(), "hub": bool(HUB_URL),
             "resting": {a: {"until": int(u), "reason": r} for a, (u, r) in _rest.items() if u > now},
             "passes_expire": {a: min((p["expires_at"] for k, p in d.get("passes", {}).items() if k.startswith("router:")),
                                      default=None) for a, d in _accounts.items()}}
